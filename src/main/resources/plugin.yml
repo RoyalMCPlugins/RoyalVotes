@@ -9,7 +9,7 @@ description: Receives Votifier votes itself and pays vote rewards, streaks, mile
 provides: [Votifier]
 # Placeholders in reward text resolve through PlaceholderAPI when it is installed. eco is listed only
 # for ordering, so the libreforge vote trigger is switched on as early as possible.
-softdepend: [PlaceholderAPI, eco]
+softdepend: [PlaceholderAPI, eco, Vault]
 commands:
   vote:
     description: Show the vote links.

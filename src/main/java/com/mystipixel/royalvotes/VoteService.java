@@ -5,6 +5,7 @@ import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.PlayerStats;
 import com.mystipixel.royalvotes.data.Streaks;
 import com.mystipixel.royalvotes.data.VoteStore;
+import com.mystipixel.royalvotes.hook.RewardCoins;
 import com.mystipixel.royalvotes.reward.Reward;
 import com.mystipixel.royalvotes.reward.Thresholds;
 import com.mystipixel.royalvotes.util.Text;
@@ -28,6 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
@@ -49,6 +51,7 @@ public final class VoteService {
     private final RoyalVotesPlugin plugin;
     private final VoteStore store;
     private final SkyblockSave skyblock;
+    private final RewardCoins coins;
 
     private ZoneId zone = ZoneId.systemDefault();
     private int maxQueued;
@@ -76,6 +79,14 @@ public final class VoteService {
         this.plugin = plugin;
         this.store = store;
         this.skyblock = SkyblockSave.register(plugin);
+        this.coins = new RewardCoins(plugin);
+        // on the first tick: EconGuard may enable after RoyalVotes. Not a softdepend, since EconGuard loads after
+        // EcoBits, that can load after libreforge, and libreforge after "Votifier", which this plugin provides.
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (coins.active()) {
+                plugin.getLogger().info("EconGuard detected: coins paid by vote rewards are reported to it.");
+            }
+        });
     }
 
     public void reload(FileConfiguration config) {
@@ -148,8 +159,25 @@ public final class VoteService {
         INVALID_USERNAME
     }
 
-    /** Entry point for every vote, real or {@code /royalvotes fakevote}. */
+    /** Entry point for real votes. */
     public Received receive(Vote vote) {
+        return receive(vote, Runnable::run);
+    }
+
+    /**
+     * Entry point for {@code /royalvotes fakevote}. The server holds commands dispatched inside a command until
+     * that command ends, so the rewards are paid on the next tick: otherwise the player is saved, and their coins
+     * are counted for EconGuard, before the reward commands have run.
+     */
+    public Received receiveFromCommand(Vote vote) {
+        return receive(vote, this::nextTick);
+    }
+
+    private void nextTick(Runnable payout) {
+        Bukkit.getScheduler().runTask(plugin, payout);
+    }
+
+    private Received receive(Vote vote, Executor payouts) {
         String username = vote.getUsername() == null ? "" : vote.getUsername().trim();
         if (!USERNAME.matcher(username).matches()) {
             plugin.getLogger().warning("Ignored a vote from " + vote.getServiceName()
@@ -161,7 +189,7 @@ public final class VoteService {
             plugin.getLogger().info("Vote: " + username + " via " + service);
         }
 
-        countTowardsParty();
+        countTowardsParty(payouts);
 
         PendingVote pending = new PendingVote(service, username,
                 vote.getAddress() == null ? "" : vote.getAddress(), System.currentTimeMillis());
@@ -170,13 +198,13 @@ public final class VoteService {
         // may not have their data loaded yet. The join task pays the vote with the rest of the queue.
         boolean joiningNow = player != null && joining.containsKey(player.getUniqueId());
         if (player != null && !joiningNow) {
-            deliverLive(player, pending);
+            payouts.execute(() -> deliverLive(player, pending));
             return Received.DELIVERED;
         }
         if (!store.enqueue(pending, maxQueued)) {
             if (joiningNow) {
                 // they are online, so paying a moment early beats dropping the vote
-                deliverLive(player, pending);
+                payouts.execute(() -> deliverLive(player, pending));
                 return Received.DELIVERED;
             }
             plugin.getLogger().warning(username + " already has " + maxQueued + " votes queued;"
@@ -309,6 +337,12 @@ public final class VoteService {
     }
 
     private void deliverLive(Player player, PendingVote vote) {
+        if (!player.isOnline()) {
+            // left in the tick between a fakevote and its payout
+            store.enqueue(vote, maxQueued);
+            store.saveIfDirty(true);
+            return;
+        }
         try {
             deliver(player, vote);
         } finally {
@@ -347,6 +381,17 @@ public final class VoteService {
         values.put("streak", String.valueOf(stats.streak()));
         values.put("best_streak", String.valueOf(stats.bestStreak()));
 
+        coins.measure(player, "reward", vote.service(), () -> payRewards(player, vote, stats, newStreakDay, values));
+
+        // Last, so a listener that throws cannot cost the player the rewards above.
+        Vote event = new Vote(vote.service(), player.getName(), vote.address(),
+                String.valueOf(vote.receivedAt() / 1000));
+        Bukkit.getPluginManager().callEvent(new VotifierEvent(event));
+        plugin.forwardToLibreforge(event);
+    }
+
+    private void payRewards(Player player, PendingVote vote, PlayerStats stats, boolean newStreakDay,
+                            Map<String, String> values) {
         serviceRewards.getOrDefault(vote.service().toLowerCase(), voteReward).give(player, values);
         for (Bonus bonus : bonuses) {
             if (ThreadLocalRandom.current().nextDouble(100) < bonus.chance()) {
@@ -362,15 +407,9 @@ public final class VoteService {
         for (Reward reward : milestoneRewards.matching(stats.total())) {
             reward.give(player, values);
         }
-
-        // Last, so a listener that throws cannot cost the player the rewards above.
-        Vote event = new Vote(vote.service(), player.getName(), vote.address(),
-                String.valueOf(vote.receivedAt() / 1000));
-        Bukkit.getPluginManager().callEvent(new VotifierEvent(event));
-        plugin.forwardToLibreforge(event);
     }
 
-    private void countTowardsParty() {
+    private void countTowardsParty(Executor payouts) {
         if (!partyEnabled) {
             return;
         }
@@ -386,10 +425,15 @@ public final class VoteService {
             return;
         }
         store.partyCount(0);
-        startParty();
+        payouts.execute(this::startParty);
     }
 
-    public void startParty() {
+    /** For {@code /royalvotes party start}; on the next tick for the reason in {@link #receiveFromCommand}. */
+    public void startPartyFromCommand() {
+        nextTick(this::startParty);
+    }
+
+    private void startParty() {
         if (!partyBroadcast.isEmpty()) {
             Bukkit.broadcast(Text.chat(partyBroadcast));
         }
@@ -400,7 +444,8 @@ public final class VoteService {
             }
         }
         for (Player online : List.copyOf(Bukkit.getOnlinePlayers())) {
-            partyPlayerReward.give(online, Map.of("player", online.getName()));
+            coins.measure(online, "party-reward", null,
+                    () -> partyPlayerReward.give(online, Map.of("player", online.getName())));
         }
     }
 

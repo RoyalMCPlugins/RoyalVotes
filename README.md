@@ -46,6 +46,14 @@ xp-gain-methods:
 Because queued votes are replayed on join, a player who votes from their phone before logging in
 still gets battlepass progress — with plain Votifier that vote is silently lost.
 
+## EconGuard
+
+[EconGuard](https://github.com/RoyalMCPlugins/EconGuard) is optional. When it and a Vault economy are installed, the
+coins a player's vote rewards pay are reported to it as income: `votes/reward` for votes (bonus, streak and
+milestone rewards included) and `votes/party-reward` for vote parties. The amount is what the player's Vault
+balance gained while the reward commands ran, so nothing has to be configured. Items, other currencies,
+commands that pay later and `party.global-commands` are not reported. Without EconGuard nothing changes.
+
 ## Setup
 
 1. Drop the jar in `plugins/`, start the server once.
