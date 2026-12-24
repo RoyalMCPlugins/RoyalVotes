@@ -1,15 +1,19 @@
 package com.mystipixel.royalvotes.data;
 
+import com.mystipixel.royalvotes.config.ConfigFiles;
+import com.mystipixel.royalvotes.util.AtomicFiles;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -25,18 +29,39 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Player totals, the offline queue and the party counter, in one {@code data.yml}. Changes are main-thread
  * only; {@link #peek}, {@link #pendingCount} and {@link #top} may also be read by async placeholders.
  * Saves copy the data into a plain snapshot on the main thread, then build the YAML and write it through
  * a temp file on one writer thread, so a crash mid-write cannot truncate the data file and writes land
- * in order.
+ * in order. The file each write replaces is kept as {@code data.yml.bak}.
  */
 public final class VoteStore {
 
+    // repeating a failed write every few seconds must not repeat the stack trace that often
+    private static final long FAILURE_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final DateTimeFormatter BROKEN_SUFFIX = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+
+    /** What {@link #load} found on disk. */
+    public enum Loaded {
+        /** data.yml was read, or there is none yet */
+        OK,
+        /** data.yml was unreadable and set aside; the previous save, data.yml.bak, was loaded instead */
+        FROM_BACKUP,
+        /** data.yml is unreadable and there is no usable backup; nothing was loaded and nothing will be saved */
+        UNREADABLE
+    }
+
+    // null in tests, which never touch the leaderboard cache
     private final JavaPlugin plugin;
+    private final Logger logger;
     private final File file;
+    // false after an unreadable data.yml: saving then would replace the owner's file with an empty one
+    private boolean usable = true;
+    private volatile boolean writeFailed;
+    private long lastFailureLog;
     private final Map<UUID, PlayerStats> stats = new ConcurrentHashMap<>();
     // lowercase username to queued votes; keyed by name because that is all a vote carries
     private final Map<String, List<PendingVote>> pending = new ConcurrentHashMap<>();
@@ -63,18 +88,89 @@ public final class VoteStore {
     }
 
     public VoteStore(JavaPlugin plugin) {
-        this.plugin = plugin;
-        this.file = new File(plugin.getDataFolder(), "data.yml");
+        this(plugin, plugin.getDataFolder(), plugin.getLogger());
     }
 
-    public void load() {
+    VoteStore(JavaPlugin plugin, File folder, Logger logger) {
+        this.plugin = plugin;
+        this.logger = logger;
+        this.file = new File(folder, "data.yml");
+    }
+
+    /**
+     * Read data.yml. A file that is not valid YAML is never treated as "no data": it is set aside as
+     * {@code data.yml.broken-<time>} and the previous save is loaded from {@code data.yml.bak}, or, with
+     * no usable backup, the file stays where it is and the store refuses to save over it.
+     */
+    public Loaded load() {
         stats.clear();
         pending.clear();
+        partyCount = 0;
         topStale = true;
+        usable = true;
         if (!file.isFile()) {
-            return;
+            return Loaded.OK;
         }
-        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+        try {
+            read(ConfigFiles.parse(file));
+            return Loaded.OK;
+        } catch (IOException | InvalidConfigurationException | RuntimeException broken) {
+            return recover(describe(broken));
+        }
+    }
+
+    private Loaded recover(String problem) {
+        File backup = AtomicFiles.backupOf(file.toPath()).toFile();
+        YamlConfiguration previous = null;
+        if (backup.isFile()) {
+            try {
+                previous = ConfigFiles.parse(backup);
+            } catch (IOException | InvalidConfigurationException | RuntimeException alsoBroken) {
+                logger.severe("data.yml.bak cannot be read either (" + describe(alsoBroken) + ").");
+            }
+        }
+        if (previous == null) {
+            usable = false;
+            logger.severe("data.yml cannot be read (" + problem + ") and there is no usable data.yml.bak."
+                    + " Vote totals, streaks and queued votes were NOT loaded, and nothing will be saved,"
+                    + " so the file is not overwritten. Repair data.yml (or delete it to start from"
+                    + " nothing) and restart.");
+            return Loaded.UNREADABLE;
+        }
+        Path broken = file.toPath().resolveSibling("data.yml.broken-" + LocalDateTime.now().format(BROKEN_SUFFIX));
+        try {
+            Files.copy(file.toPath(), broken, StandardCopyOption.REPLACE_EXISTING);
+            // the failed read may have got part of the way
+            stats.clear();
+            pending.clear();
+            partyCount = 0;
+            read(previous);
+            // data.yml must hold the recovered state before anything else happens: were the broken file
+            // still in place at the next start, with a newer backup, this recovery could not be repeated
+            dirty = false;
+            AtomicFiles.write(file.toPath(), serialise(snapshot()), false);
+        } catch (IOException | RuntimeException failed) {
+            stats.clear();
+            pending.clear();
+            partyCount = 0;
+            usable = false;
+            logger.log(Level.SEVERE, "data.yml cannot be read (" + problem + ") and restoring data.yml.bak"
+                    + " failed. Nothing was loaded and nothing will be saved. Repair data.yml and restart.",
+                    failed);
+            return Loaded.UNREADABLE;
+        }
+        logger.severe("data.yml could not be read (" + problem + "). It was kept as " + broken.getFileName()
+                + " and the previous save, data.yml.bak, was loaded instead. Votes received after that"
+                + " save may be missing.");
+        return Loaded.FROM_BACKUP;
+    }
+
+    private static String describe(Exception broken) {
+        return broken instanceof InvalidConfigurationException invalid
+                ? ConfigFiles.describe(invalid) : String.valueOf(broken.getMessage());
+    }
+
+    private void read(YamlConfiguration yaml) {
         partyCount = yaml.getInt("party.count", 0);
 
         ConfigurationSection players = yaml.getConfigurationSection("players");
@@ -152,6 +248,9 @@ public final class VoteStore {
      */
     public List<PlayerStats> top() {
         if (topStale) {
+            if (plugin == null) {
+                return topCache;
+            }
             if (plugin.getServer().isPrimaryThread()) {
                 topStale = false;
                 List<PlayerStats> sorted = new ArrayList<>(stats.values());
@@ -207,6 +306,12 @@ public final class VoteStore {
         }
     }
 
+    /** A copy of what is queued for a name, in no particular order. */
+    public List<PendingVote> queued(String username) {
+        List<PendingVote> votes = pending.get(username.toLowerCase(Locale.ROOT));
+        return votes == null ? List.of() : List.copyOf(votes);
+    }
+
     public int pendingCount(String username) {
         List<PendingVote> votes = pending.get(username.toLowerCase(Locale.ROOT));
         return votes == null ? 0 : votes.size();
@@ -246,7 +351,8 @@ public final class VoteStore {
     }
 
     public void saveIfDirty(boolean async) {
-        if (!dirty) {
+        // a write that failed is tried again here, on the save timer and at shutdown, until one lands
+        if (!usable || (!dirty && !writeFailed)) {
             return;
         }
         dirty = false;
@@ -270,6 +376,10 @@ public final class VoteStore {
      * here and runs {@code afterWrite} straight away.
      */
     public void saveThen(Consumer<Boolean> afterWrite) {
+        if (!usable) {
+            afterWrite.accept(false);
+            return;
+        }
         dirty = false;
         Snapshot snapshot = snapshot();
         long sequence = ++saveSequence;
@@ -287,7 +397,7 @@ public final class VoteStore {
         writer.shutdown();
         try {
             if (!writer.awaitTermination(30, TimeUnit.SECONDS)) {
-                plugin.getLogger().warning("data.yml writer did not finish in 30s; saving anyway.");
+                logger.warning("data.yml writer did not finish in 30s; saving anyway.");
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -322,7 +432,8 @@ public final class VoteStore {
             yaml.set(base + ".last-vote", entry.lastVote());
         }
         // Bedrock-style names can start with '.', which is YamlConfiguration's path separator, so the
-        // key is made path-safe. Loading never reads the key back: each vote carries its username.
+        // key is made path-safe with a character no username can contain ('_' would merge ".steve"
+        // with "_steve"). Loading never reads the key back: each vote carries its username.
         ConfigurationSection queued = yaml.createSection("pending");
         for (Map.Entry<String, List<PendingVote>> entry : snapshot.pending().entrySet()) {
             List<Map<String, Object>> votes = new ArrayList<>();
@@ -334,7 +445,7 @@ public final class VoteStore {
                 raw.put("received", vote.receivedAt());
                 votes.add(raw);
             }
-            queued.set(entry.getKey().replace('.', '_'), votes);
+            queued.set(entry.getKey().replace('.', '~'), votes);
         }
         return yaml.saveToString();
     }
@@ -346,23 +457,20 @@ public final class VoteStore {
             if (sequence <= writtenSequence) {
                 return true;
             }
-            writtenSequence = sequence;
             try {
-                File folder = file.getParentFile();
-                if (!folder.isDirectory() && !folder.mkdirs()) {
-                    throw new IOException("could not create " + folder);
-                }
-                File temp = new File(folder, "data.yml.tmp");
-                Files.writeString(temp.toPath(), serialised, StandardCharsets.UTF_8);
-                try {
-                    Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
-                } catch (AtomicMoveNotSupportedException unsupported) {
-                    Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                }
+                AtomicFiles.write(file.toPath(), serialised, true);
+                writtenSequence = sequence;
+                writeFailed = false;
                 return true;
-            } catch (IOException failed) {
-                plugin.getLogger().log(Level.SEVERE, "Could not save data.yml. Vote totals since the"
-                        + " last successful save will be lost on restart", failed);
+            } catch (IOException | RuntimeException failed) {
+                writeFailed = true;
+                long now = System.nanoTime();
+                if (lastFailureLog == 0 || now - lastFailureLog >= FAILURE_LOG_INTERVAL_NANOS) {
+                    lastFailureLog = now;
+                    logger.log(Level.SEVERE, "Could not save data.yml; trying again every few seconds and"
+                            + " at shutdown. Vote totals since the last successful save are lost if the"
+                            + " server stops before a save succeeds", failed);
+                }
                 return false;
             }
         }

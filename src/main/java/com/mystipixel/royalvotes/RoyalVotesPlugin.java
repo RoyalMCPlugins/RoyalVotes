@@ -75,7 +75,12 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         }
 
         this.store = new VoteStore(this);
-        store.load();
+        if (store.load() == VoteStore.Loaded.UNREADABLE) {
+            // the store has said why; running on would pay first-vote and milestone rewards again
+            getLogger().severe("Disabling RoyalVotes until data.yml is repaired.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         this.votes = new VoteService(this, store);
         votes.reload(getConfig());
 
