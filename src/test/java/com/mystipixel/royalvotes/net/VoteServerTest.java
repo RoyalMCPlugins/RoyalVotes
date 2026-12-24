@@ -282,8 +282,8 @@ class VoteServerTest {
 
         Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
         cipher.init(Cipher.ENCRYPT_MODE, keys.getPublic());
-        byte[] packet = cipher.doFinal("VOTE\nExampleSite.com\nSteve\n1.2.3.4\n1700000000\n"
-                .getBytes(StandardCharsets.UTF_8));
+        byte[] packet = cipher.doFinal(("VOTE\nExampleSite.com\nSteve\n1.2.3.4\n"
+                + System.currentTimeMillis() / 1000 + "\n").getBytes(StandardCharsets.UTF_8));
 
         for (int i = 0; i < 3; i++) {
             try (Socket client = connect()) {
@@ -308,5 +308,104 @@ class VoteServerTest {
         awaitVote();
         awaitVote();
         assertNull(received.poll(500, TimeUnit.MILLISECONDS), "a resent v2 vote was counted twice");
+    }
+
+    private static KeyPair rsaKeys() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        return generator.generateKeyPair();
+    }
+
+    private static byte[] v1(KeyPair keys, String username, String timestamp) throws Exception {
+        Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        cipher.init(Cipher.ENCRYPT_MODE, keys.getPublic());
+        return cipher.doFinal(("VOTE\nExampleSite.com\n" + username + "\n1.2.3.4\n" + timestamp + "\n")
+                .getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Sends raw bytes after the greeting and waits for the server to finish with the connection. */
+    private void sendRaw(byte[] packet) throws IOException {
+        try (Socket client = connect()) {
+            assertNotNull(greeting(client));
+            client.getOutputStream().write(packet);
+            client.getOutputStream().flush();
+            client.shutdownOutput();
+            client.getInputStream().readAllBytes();
+        }
+    }
+
+    @Test
+    void oldCapturedV1VoteIsRefusedByAFreshGuard() throws Exception {
+        // a fresh guard is what a restart used to leave behind
+        KeyPair keys = rsaKeys();
+        start(new VoteServer.Limits(4, 0, 5000), keys, new ReplayGuard(600_000, 100));
+        sendRaw(v1(keys, "Steve", "1700000000"));
+        sendRaw(v1(keys, "Alex", String.valueOf(System.currentTimeMillis() / 1000)));
+        assertEquals("Alex", awaitVote().getUsername());
+        assertNull(received.poll(300, TimeUnit.MILLISECONDS), "a v1 vote from 2023 was counted");
+    }
+
+    @Test
+    void v1VotesWithoutATimestampCountOncePerCooldown() throws Exception {
+        KeyPair keys = rsaKeys();
+        start(new VoteServer.Limits(4, 0, 5000), keys, new ReplayGuard(600_000, 600_000, 100));
+        byte[] packet = v1(keys, "Steve", "0");
+        sendRaw(packet);
+        sendRaw(packet);
+        sendRaw(v1(keys, "Alex", "0"));
+        assertEquals("Steve", awaitVote().getUsername());
+        assertEquals("Alex", awaitVote().getUsername());
+        assertNull(received.poll(300, TimeUnit.MILLISECONDS), "a timestamp-less v1 vote was replayed");
+    }
+
+    @Test
+    void anAddressOverItsRateIsClosedBeforeTheGreeting() throws Exception {
+        start(new VoteServer.Limits(8, 0, 5000, 3, 0, null), null, null);
+        for (int i = 0; i < 3; i++) {
+            assertEquals("{\"status\":\"ok\"}", sendV2(connect(), "Steve", i));
+        }
+        for (int i = 0; i < 5; i++) {
+            assertNull(greeting(connect()), "connection " + (i + 4) + " in one minute was served");
+        }
+        assertEquals(3, received.size());
+    }
+
+    @Test
+    void v1DecryptsAreCappedButV2StillGetsThrough() throws Exception {
+        KeyPair keys = rsaKeys();
+        start(new VoteServer.Limits(8, 0, 5000, 0, 2, null), keys, null);
+        // garbage that is not v2: each one would cost an RSA decrypt
+        byte[] garbage = new byte[256];
+        java.util.Arrays.fill(garbage, (byte) 0x41);
+        sendRaw(garbage);
+        sendRaw(garbage);
+        // The budget for this second is spent, so a valid v1 vote is refused without decrypting. Sent
+        // back to back on loopback these fit well inside the second; a slow machine only makes the
+        // budget refill, which the upper bound below allows for.
+        String stamp = String.valueOf(System.currentTimeMillis() / 1000);
+        for (int i = 0; i < 6; i++) {
+            sendRaw(v1(keys, "Steve" + i, stamp));
+        }
+        assertEquals("{\"status\":\"ok\"}", sendV2(connect(), "Alex", 5));
+        List<Vote> votes = new ArrayList<>();
+        Vote vote;
+        while ((vote = received.poll(500, TimeUnit.MILLISECONDS)) != null) {
+            votes.add(vote);
+        }
+        assertTrue(votes.stream().anyMatch(v -> v.getUsername().equals("Alex")), "the v2 vote was lost");
+        assertTrue(votes.size() < 7, "every v1 vote was decrypted despite the budget");
+    }
+
+    @Test
+    void onlyListedAddressesGetAGreeting() throws Exception {
+        List<String> invalid = new ArrayList<>();
+        start(new VoteServer.Limits(4, 0, 5000, 0, 0,
+                AddressRules.AllowList.parse(List.of("203.0.113.0/24"), invalid::add)), null, null);
+        assertNull(greeting(connect()));
+        server.stop();
+        start(new VoteServer.Limits(4, 0, 5000, 0, 0,
+                AddressRules.AllowList.parse(List.of("203.0.113.0/24", "127.0.0.0/8"), invalid::add)), null, null);
+        assertEquals("{\"status\":\"ok\"}", sendV2(connect(), "Steve", 1));
+        assertTrue(invalid.isEmpty());
     }
 }

@@ -36,19 +36,36 @@ import java.util.logging.Logger;
 public final class VoteServer {
 
     /**
-     * @param workers          connections handled at once; past that, new ones are closed immediately
-     * @param maxPerAddress    connections one remote address may hold at once, 0 for no limit
-     * @param deadlineMillis   time from accept to a fully read vote before the connection is dropped
+     * An "address" below is one sender as {@link AddressRules#sender} counts it: an IPv4 address or an
+     * IPv6 /64.
+     *
+     * @param workers              connections handled at once; past that, new ones are closed immediately
+     * @param maxPerAddress        connections one address may hold at once, 0 for no limit
+     * @param deadlineMillis       time from accept to a fully read vote before the connection is dropped
+     * @param perAddressPerMinute  connections one address may open per minute, 0 for no limit
+     * @param v1DecryptsPerSecond  RSA decrypts per second across all connections, 0 for no limit
+     * @param allowed              the only addresses that may connect, or null for everyone
      */
-    public record Limits(int workers, int maxPerAddress, int deadlineMillis) {
-        public static final Limits DEFAULT = new Limits(16, 6, 5000);
+    public record Limits(int workers, int maxPerAddress, int deadlineMillis, int perAddressPerMinute,
+                         int v1DecryptsPerSecond, AddressRules.AllowList allowed) {
+        public static final Limits DEFAULT = new Limits(16, 6, 5000, 60, 20, null);
 
         public Limits {
             workers = Math.max(1, workers);
             maxPerAddress = Math.max(0, maxPerAddress);
             deadlineMillis = Math.max(100, deadlineMillis);
+            perAddressPerMinute = Math.max(0, perAddressPerMinute);
+            v1DecryptsPerSecond = Math.max(0, v1DecryptsPerSecond);
+        }
+
+        /** Concurrency limits only: no rate limits and no allow list. */
+        public Limits(int workers, int maxPerAddress, int deadlineMillis) {
+            this(workers, maxPerAddress, deadlineMillis, 0, 0, null);
         }
     }
+
+    // refused connections and votes are worth a line outside debug, but not one line each
+    private static final long REFUSAL_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
 
     private final Logger logger;
     private final String host;
@@ -60,6 +77,10 @@ public final class VoteServer {
     private final Limits limits;
     private final ReplayGuard replays;
     private final SecureRandom random = new SecureRandom();
+    // null when the limit is off
+    private final RateLimiter<InetAddress> addressRate;
+    private final RateLimiter<Boolean> v1Rate;
+    private final Map<String, Long> lastRefusalLog = new ConcurrentHashMap<>();
     // only the acceptor adds; workers remove when they finish
     private final Map<InetAddress, Integer> perAddress = new ConcurrentHashMap<>();
     // connections a worker is handling, so stop() can close them instead of leaving workers blocked in read
@@ -87,6 +108,10 @@ public final class VoteServer {
         this.debug = debug;
         this.limits = limits == null ? Limits.DEFAULT : limits;
         this.replays = replays;
+        this.addressRate = this.limits.perAddressPerMinute() == 0 ? null
+                : new RateLimiter<>(this.limits.perAddressPerMinute(), TimeUnit.MINUTES.toNanos(1));
+        this.v1Rate = this.limits.v1DecryptsPerSecond() == 0 ? null
+                : new RateLimiter<>(this.limits.v1DecryptsPerSecond(), TimeUnit.SECONDS.toNanos(1));
     }
 
     public void start() throws IOException {
@@ -164,10 +189,28 @@ public final class VoteServer {
     }
 
     private void dispatch(Socket client) {
-        InetAddress address = client.getInetAddress();
+        InetAddress remote = client.getInetAddress();
+        InetAddress address = AddressRules.sender(remote);
         boolean claimed = false;
         try {
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limits.deadlineMillis());
+            // cheapest checks first, and all of them before a worker or any crypto is spent
+            if (limits.allowed() != null && !limits.allowed().allows(remote)) {
+                if (debug) {
+                    logger.warning("Closed a connection from " + remote.getHostAddress()
+                            + ": not in listener.allowed-addresses");
+                }
+                closeQuietly(client);
+                return;
+            }
+            if (addressRate != null && !addressRate.tryAcquire(address)) {
+                refusal("rate", "Closing connections from " + address.getHostAddress() + ": more than "
+                        + limits.perAddressPerMinute() + " in a minute"
+                        + " (listener.max-connections-per-ip-per-minute). If that address is your own proxy"
+                        + " or tunnel, raise the limit or set it to 0.");
+                closeQuietly(client);
+                return;
+            }
             if (!claim(address)) {
                 if (debug) {
                     logger.warning("Closed a connection from " + address.getHostAddress() + ": it already has "
@@ -239,15 +282,27 @@ public final class VoteServer {
             out.write(VoteProtocol.greeting(challenge).getBytes(StandardCharsets.UTF_8));
             out.flush();
 
-            Vote vote = VoteProtocol.read(in, out, challenge, rsaKey, tokenLookup);
-            if (replays != null && !replays.firstSeen(vote)) {
-                if (debug) {
-                    logger.warning("Ignored a duplicate vote from " + remote + " (" + vote.getServiceName()
-                            + ", " + vote.getUsername() + ", " + vote.getTimeStamp() + "): replayed or resent");
+            VoteProtocol.Incoming incoming = VoteProtocol.receive(in, out, challenge, rsaKey, tokenLookup,
+                    () -> v1Rate == null || v1Rate.tryAcquire(Boolean.TRUE));
+            Vote vote = incoming.vote();
+            ReplayGuard.Verdict verdict = replays == null ? ReplayGuard.Verdict.NEW
+                    : replays.check(vote, incoming.v1());
+            switch (verdict) {
+                case NEW -> onVote.accept(vote);
+                case REPEAT -> {
+                    if (debug) {
+                        logger.warning("Ignored a duplicate vote from " + remote + " (" + describe(vote)
+                                + "): replayed or resent");
+                    }
                 }
-                return;
+                // These two can also mean a vote site is misbehaving, so the owner hears of it without debug.
+                case STALE -> refusal("stale", "Ignored a v1 vote from " + remote + " (" + describe(vote)
+                        + "): its timestamp is further from now than listener.replay-window-minutes, so it is"
+                        + " an old vote sent again, or that site's clock (or this server's) is wrong.");
+                case TOO_SOON -> refusal("too-soon", "Ignored a v1 vote from " + remote + " ("
+                        + describe(vote) + "): it has no usable timestamp and the same site already sent a"
+                        + " vote for this player within listener.replay-no-timestamp-cooldown-minutes.");
             }
-            onVote.accept(vote);
         } catch (VoteProtocol.VoteException rejected) {
             // port scanners hit this constantly, so only log it while debugging a vote site
             if (debug) {
@@ -259,6 +314,26 @@ public final class VoteServer {
             }
         } catch (RuntimeException unexpected) {
             logger.log(Level.WARNING, "Unexpected error handling a vote from " + remote, unexpected);
+        }
+    }
+
+    // what a site sent, made safe for one log line
+    private static String describe(Vote vote) {
+        return clip(vote.getServiceName()) + ", " + clip(vote.getUsername()) + ", " + clip(vote.getTimeStamp());
+    }
+
+    private static String clip(String text) {
+        String clean = String.valueOf(text).replaceAll("[^\\x20-\\x7E]", "?");
+        return clean.length() <= 40 ? clean : clean.substring(0, 40) + "...";
+    }
+
+    // at most one line a minute per kind of refusal, so nobody can fill the log from outside
+    private void refusal(String kind, String message) {
+        long now = System.nanoTime();
+        Long last = lastRefusalLog.get(kind);
+        if (last == null || now - last >= REFUSAL_LOG_INTERVAL_NANOS) {
+            lastRefusalLog.put(kind, now);
+            logger.warning(message);
         }
     }
 

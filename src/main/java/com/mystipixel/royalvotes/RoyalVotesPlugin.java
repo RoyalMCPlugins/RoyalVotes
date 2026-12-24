@@ -7,9 +7,11 @@ import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.LibreforgeHook;
 import com.mystipixel.royalvotes.hook.StaleVoteForwarder;
 import com.mystipixel.royalvotes.hook.VotesExpansion;
+import com.mystipixel.royalvotes.net.AddressRules;
 import com.mystipixel.royalvotes.net.ReplayGuard;
 import com.mystipixel.royalvotes.net.RsaKeys;
 import com.mystipixel.royalvotes.net.VoteServer;
+import com.mystipixel.royalvotes.util.AtomicFiles;
 import com.mystipixel.royalvotes.util.Text;
 import com.vexsoftware.votifier.model.Vote;
 import org.bstats.bukkit.Metrics;
@@ -24,6 +26,9 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.lang.reflect.InvocationTargetException;
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -52,6 +57,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
     private VoteServer server;
     // outlives listener restarts, so a /royalvotes reload does not reopen the replay window
     private ReplayGuard replays;
+    private final Object replayWriteLock = new Object();
     private VotesExpansion expansion;
     private Metrics metrics;
     private enum ListenerState { NOT_STARTED, DISABLED, LISTENING, FAILED }
@@ -116,6 +122,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             votes.expireQueue();
             store.saveIfDirty(true);
+            saveReplays(true);
         }, HOUSEKEEPING_TICKS, HOUSEKEEPING_TICKS);
         Bukkit.getScheduler().runTaskTimer(this, () -> store.saveIfDirty(true), SAVE_TICKS, SAVE_TICKS);
 
@@ -152,6 +159,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             metrics.shutdown();
             metrics = null;
         }
+        saveReplays(false);
         if (votes != null) {
             votes.requeueInFlight();
         }
@@ -295,15 +303,33 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             }
         }
 
+        int perAddress = config.getInt("max-connections-per-ip", VoteServer.Limits.DEFAULT.maxPerAddress());
+        AddressRules.AllowList allowed = AddressRules.AllowList.parse(config.getStringList("allowed-addresses"),
+                entry -> getLogger().warning("listener.allowed-addresses: '" + entry + "' is not an IP"
+                        + " address or a range like 203.0.113.0/24; skipped."));
+        if (allowed != null && allowed.size() == 0) {
+            getLogger().severe("listener.allowed-addresses has no usable entry, so every connection will"
+                    + " be refused. Fix the list, or empty it to accept votes from anywhere.");
+        }
         VoteServer.Limits limits = new VoteServer.Limits(
                 config.getInt("max-connections", VoteServer.Limits.DEFAULT.workers()),
-                config.getInt("max-connections-per-ip", VoteServer.Limits.DEFAULT.maxPerAddress()),
-                config.getInt("connection-timeout-ms", VoteServer.Limits.DEFAULT.deadlineMillis()));
+                perAddress,
+                config.getInt("connection-timeout-ms", VoteServer.Limits.DEFAULT.deadlineMillis()),
+                // A config from before this option existed that says "no per-address limit" is a server
+                // behind a tunnel or proxy, where every vote comes from one address: leave that one off too.
+                config.getInt("max-connections-per-ip-per-minute",
+                        perAddress == 0 ? 0 : VoteServer.Limits.DEFAULT.perAddressPerMinute()),
+                config.getInt("max-v1-decrypts-per-second", VoteServer.Limits.DEFAULT.v1DecryptsPerSecond()),
+                allowed);
         long window = Math.max(0, config.getLong("replay-window-minutes", 2880)) * 60_000L;
+        long cooldown = Math.max(0, config.getLong("replay-no-timestamp-cooldown-minutes", 720)) * 60_000L;
         if (window == 0) {
             replays = null;
-        } else if (replays == null || replays.windowMillis() != window) {
-            replays = new ReplayGuard(window, ReplayGuard.DEFAULT_MAX_ENTRIES);
+        } else if (replays == null) {
+            replays = new ReplayGuard(window, cooldown, ReplayGuard.DEFAULT_MAX_ENTRIES);
+            restoreReplays();
+        } else {
+            replays.configure(window, cooldown);
         }
 
         server = new VoteServer(getLogger(), host, port, keys == null ? null : keys.getPrivate(),
@@ -320,6 +346,47 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             listenerState = ListenerState.FAILED;
             getLogger().severe("Could not listen on " + host + ":" + port + " (" + unbindable.getMessage()
                     + "). Is another process using the port? Votes will not arrive until this is fixed.");
+        }
+    }
+
+    private File replayFile() {
+        return new File(getDataFolder(), "replay-guard.txt");
+    }
+
+    // what the guard remembered before the restart, so a captured vote cannot simply wait for one
+    private void restoreReplays() {
+        File file = replayFile();
+        if (!file.isFile()) {
+            return;
+        }
+        try {
+            replays.restore(Files.readAllLines(file.toPath(), StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException unreadable) {
+            getLogger().warning("Could not read replay-guard.txt (" + unreadable + "). Votes received"
+                    + " before this restart are not protected against being sent again.");
+        }
+    }
+
+    private void saveReplays(boolean async) {
+        ReplayGuard guard = replays;
+        if (guard == null || !guard.takeChanged()) {
+            return;
+        }
+        String content = String.join("\n", guard.snapshot()) + "\n";
+        Runnable write = () -> {
+            // the shutdown write can meet one still running on an async thread
+            synchronized (replayWriteLock) {
+                try {
+                    AtomicFiles.write(replayFile().toPath(), content, false);
+                } catch (IOException | RuntimeException failed) {
+                    getLogger().log(Level.WARNING, "Could not save replay-guard.txt", failed);
+                }
+            }
+        };
+        if (async && isEnabled()) {
+            Bukkit.getScheduler().runTaskAsynchronously(this, write);
+        } else {
+            write.run();
         }
     }
 
