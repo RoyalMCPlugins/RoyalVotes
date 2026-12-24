@@ -26,6 +26,15 @@
             <id>placeholderapi</id>
             <url>https://repo.extendedclip.com/content/repositories/placeholderapi/</url>
         </repository>
+        <repository>
+            <id>royal-common</id>
+            <url>https://raw.githubusercontent.com/RoyalMCPlugins/royal-common/maven</url>
+        </repository>
+        <!-- dev branch only: swap for a released royal-common version before this goes to main -->
+        <repository>
+            <id>royal-common-dev</id>
+            <url>https://raw.githubusercontent.com/RoyalMCPlugins/royal-common/maven-dev</url>
+        </repository>
     </repositories>
 
     <dependencies>
@@ -42,6 +51,12 @@
             <artifactId>placeholderapi</artifactId>
             <version>2.11.6</version>
             <scope>provided</scope>
+        </dependency>
+        <!-- Shared code of the Royal plugins, shaded and relocated. -->
+        <dependency>
+            <groupId>com.github.joogiebear</groupId>
+            <artifactId>royal-common</artifactId>
+            <version>2026.52.0-dev.2</version>
         </dependency>
         <!-- bStats is shaded (relocated) into the jar; it is not a library-loader artifact. -->
         <dependency>
@@ -97,6 +112,10 @@
                                 <relocation>
                                     <pattern>org.bstats</pattern>
                                     <shadedPattern>com.mystipixel.royalvotes.libs.bstats</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.mystipixel.royalcommon</pattern>
+                                    <shadedPattern>com.mystipixel.royalvotes.libs.royalcommon</shadedPattern>
                                 </relocation>
                             </relocations>
                         </configuration>

@@ -1,5 +1,6 @@
 package com.mystipixel.royalvotes;
 
+import com.mystipixel.royalcommon.hooks.SkyblockSave;
 import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.PlayerStats;
 import com.mystipixel.royalvotes.data.Streaks;
@@ -47,6 +48,7 @@ public final class VoteService {
 
     private final RoyalVotesPlugin plugin;
     private final VoteStore store;
+    private final SkyblockSave skyblock;
 
     private ZoneId zone = ZoneId.systemDefault();
     private int maxQueued;
@@ -73,6 +75,7 @@ public final class VoteService {
     public VoteService(RoyalVotesPlugin plugin, VoteStore store) {
         this.plugin = plugin;
         this.store = store;
+        this.skyblock = SkyblockSave.register(plugin);
     }
 
     public void reload(FileConfiguration config) {
@@ -167,13 +170,13 @@ public final class VoteService {
         // may not have their data loaded yet. The join task pays the vote with the rest of the queue.
         boolean joiningNow = player != null && joining.containsKey(player.getUniqueId());
         if (player != null && !joiningNow) {
-            deliver(player, pending);
+            deliverLive(player, pending);
             return Received.DELIVERED;
         }
         if (!store.enqueue(pending, maxQueued)) {
             if (joiningNow) {
                 // they are online, so paying a moment early beats dropping the vote
-                deliver(player, pending);
+                deliverLive(player, pending);
                 return Received.DELIVERED;
             }
             plugin.getLogger().warning(username + " already has " + maxQueued + " votes queued;"
@@ -257,15 +260,19 @@ public final class VoteService {
         inFlight.remove(batch);
         long cutoff = System.currentTimeMillis() - expireMillis;
         int delivered = 0;
-        for (PendingVote vote : batch.votes()) {
-            if (vote.receivedAt() >= cutoff) {
-                deliver(player, vote);
-                delivered++;
+        try {
+            for (PendingVote vote : batch.votes()) {
+                if (vote.receivedAt() >= cutoff) {
+                    delivered++;
+                    deliver(player, vote);
+                }
+            }
+        } finally {
+            if (delivered > 0) {
+                savePayout(player);
             }
         }
         if (delivered > 0) {
-            // item rewards live in the player file, which the server only saves every few minutes
-            player.saveData();
             String message = plugin.message("queued-delivered", "amount", String.valueOf(delivered));
             if (!message.isEmpty()) {
                 player.sendMessage(Text.chat(message));
@@ -301,6 +308,26 @@ public final class VoteService {
         }
     }
 
+    private void deliverLive(Player player, PendingVote vote) {
+        try {
+            deliver(player, vote);
+        } finally {
+            savePayout(player);
+        }
+    }
+
+    /**
+     * Write both halves of a payout now: what the player received, then the totals that say it was paid.
+     * Saving only the totals loses the reward in a crash; saving neither pays milestones and streaks twice.
+     */
+    private void savePayout(Player player) {
+        // the server itself only saves player files every few minutes
+        player.saveData();
+        // a RoyalSkyblock server restores inventories from the profile, not from the player file
+        skyblock.saveNow(player.getUniqueId());
+        store.saveIfDirty(true);
+    }
+
     private void deliver(Player player, PendingVote vote) {
         PlayerStats stats = store.stats(player.getUniqueId(), player.getName());
         long voteDay = Instant.ofEpochMilli(vote.receivedAt()).atZone(zone).toLocalDate().toEpochDay();
@@ -327,21 +354,13 @@ public final class VoteService {
             }
         }
         // Once per day, not once per site: five sites on day 7 must not pay the day-7 reward five times.
-        boolean thresholdPaid = false;
         if (streaksEnabled && newStreakDay) {
             for (Reward reward : streakRewards.matching(stats.streak())) {
                 reward.give(player, values);
-                thresholdPaid = true;
             }
         }
         for (Reward reward : milestoneRewards.matching(stats.total())) {
             reward.give(player, values);
-            thresholdPaid = true;
-        }
-        if (thresholdPaid) {
-            // Saved now, not on the timer: after a crash in those few seconds the total or streak would
-            // be one short again and the next vote would pay the same milestone a second time.
-            store.saveIfDirty(true);
         }
 
         // Last, so a listener that throws cannot cost the player the rewards above.
