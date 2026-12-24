@@ -2,13 +2,16 @@ package com.mystipixel.royalvotes;
 
 import com.mystipixel.royalvotes.command.RoyalVotesCommand;
 import com.mystipixel.royalvotes.command.VoteCommand;
+import com.mystipixel.royalvotes.config.ConfigFiles;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.LibreforgeHook;
 import com.mystipixel.royalvotes.hook.StaleVoteForwarder;
 import com.mystipixel.royalvotes.hook.VotesExpansion;
+import com.mystipixel.royalvotes.net.AddressRules;
 import com.mystipixel.royalvotes.net.ReplayGuard;
 import com.mystipixel.royalvotes.net.RsaKeys;
 import com.mystipixel.royalvotes.net.VoteServer;
+import com.mystipixel.royalvotes.util.AtomicFiles;
 import com.mystipixel.royalvotes.util.Text;
 import com.vexsoftware.votifier.model.Vote;
 import org.bstats.bukkit.Metrics;
@@ -23,6 +26,9 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.lang.reflect.InvocationTargetException;
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -51,6 +57,9 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
     private VoteServer server;
     // outlives listener restarts, so a /royalvotes reload does not reopen the replay window
     private ReplayGuard replays;
+    private final Object replayWriteLock = new Object();
+    private long replaySaveSequence;
+    private long replayWrittenSequence;
     private VotesExpansion expansion;
     private Metrics metrics;
     private enum ListenerState { NOT_STARTED, DISABLED, LISTENING, FAILED }
@@ -73,9 +82,22 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
+        Optional<String> broken = configProblem();
+        if (broken.isPresent()) {
+            // Bukkit would hand us an empty config here: every reward gone, and a token written over the file.
+            getLogger().severe("config.yml cannot be read (" + broken.get() + "). RoyalVotes is not"
+                    + " starting, and the file has been left exactly as it is. Fix it and restart.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
 
         this.store = new VoteStore(this);
-        store.load();
+        if (store.load() == VoteStore.Loaded.UNREADABLE) {
+            // the store has said why; running on would pay first-vote and milestone rewards again
+            getLogger().severe("Disabling RoyalVotes until data.yml is repaired.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         this.votes = new VoteService(this, store);
         votes.reload(getConfig());
 
@@ -103,7 +125,10 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             votes.expireQueue();
             store.saveIfDirty(true);
         }, HOUSEKEEPING_TICKS, HOUSEKEEPING_TICKS);
-        Bukkit.getScheduler().runTaskTimer(this, () -> store.saveIfDirty(true), SAVE_TICKS, SAVE_TICKS);
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            store.saveIfDirty(true);
+            saveReplays(true);
+        }, SAVE_TICKS, SAVE_TICKS);
 
         setupMetrics();
         getLogger().info("RoyalVotes enabled, " + votes.rewardCount() + " reward(s) configured.");
@@ -138,6 +163,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             metrics.shutdown();
             metrics = null;
         }
+        saveReplays(false);
         if (votes != null) {
             votes.requeueInFlight();
         }
@@ -231,10 +257,28 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 + " a reload; EcoBattlepass vote tasks will not count until the server is restarted.", failed);
     }
 
-    public void reload() {
+    /**
+     * Reload config.yml and restart the listener.
+     *
+     * @return what is wrong with config.yml when it cannot be parsed; nothing is reloaded, saved or
+     *         restarted then, so the running settings and the file both stay as they are
+     */
+    public Optional<String> reload() {
+        Optional<String> broken = configProblem();
+        if (broken.isPresent()) {
+            getLogger().severe("config.yml cannot be read (" + broken.get() + "). Nothing was"
+                    + " reloaded and the file was left as it is.");
+            return broken;
+        }
         reloadConfig();
         votes.reload(getConfig());
         startListener();
+        return Optional.empty();
+    }
+
+    private Optional<String> configProblem() {
+        File file = new File(getDataFolder(), "config.yml");
+        return file.isFile() ? ConfigFiles.problem(file) : Optional.empty();
     }
 
     private void startListener() {
@@ -263,15 +307,33 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             }
         }
 
+        int perAddress = config.getInt("max-connections-per-ip", VoteServer.Limits.DEFAULT.maxPerAddress());
+        AddressRules.AllowList allowed = AddressRules.AllowList.parse(allowedAddresses(config),
+                entry -> getLogger().warning("listener.allowed-addresses: '" + entry + "' is not an IP"
+                        + " address or a range like 203.0.113.0/24; skipped."));
+        if (allowed != null && allowed.size() == 0) {
+            getLogger().severe("listener.allowed-addresses has no usable entry, so every connection will"
+                    + " be refused. Fix the list, or empty it to accept votes from anywhere.");
+        }
         VoteServer.Limits limits = new VoteServer.Limits(
                 config.getInt("max-connections", VoteServer.Limits.DEFAULT.workers()),
-                config.getInt("max-connections-per-ip", VoteServer.Limits.DEFAULT.maxPerAddress()),
-                config.getInt("connection-timeout-ms", VoteServer.Limits.DEFAULT.deadlineMillis()));
+                perAddress,
+                config.getInt("connection-timeout-ms", VoteServer.Limits.DEFAULT.deadlineMillis()),
+                // A config from before this option existed that says "no per-address limit" is a server
+                // behind a tunnel or proxy, where every vote comes from one address: leave that one off too.
+                config.getInt("max-connections-per-ip-per-minute",
+                        perAddress == 0 ? 0 : VoteServer.Limits.DEFAULT.perAddressPerMinute()),
+                config.getInt("max-v1-decrypts-per-second", VoteServer.Limits.DEFAULT.v1DecryptsPerSecond()),
+                allowed);
         long window = Math.max(0, config.getLong("replay-window-minutes", 2880)) * 60_000L;
+        long cooldown = Math.max(0, config.getLong("replay-no-timestamp-cooldown-minutes", 0)) * 60_000L;
         if (window == 0) {
             replays = null;
-        } else if (replays == null || replays.windowMillis() != window) {
-            replays = new ReplayGuard(window, ReplayGuard.DEFAULT_MAX_ENTRIES);
+        } else if (replays == null) {
+            replays = new ReplayGuard(window, cooldown, ReplayGuard.DEFAULT_MAX_ENTRIES);
+            restoreReplays();
+        } else {
+            replays.configure(window, cooldown);
         }
 
         server = new VoteServer(getLogger(), host, port, keys == null ? null : keys.getPrivate(),
@@ -291,6 +353,71 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // Anything set here must narrow who can connect. getStringList alone would read a single address
+    // written without list brackets as "no list", and that would open the port to everyone.
+    private static List<String> allowedAddresses(ConfigurationSection listener) {
+        Object raw = listener.get("allowed-addresses");
+        if (raw == null) {
+            return List.of();
+        }
+        if (raw instanceof List<?> entries) {
+            List<String> texts = new ArrayList<>();
+            for (Object entry : entries) {
+                texts.add(String.valueOf(entry));
+            }
+            return texts;
+        }
+        String single = String.valueOf(raw).trim();
+        return single.isEmpty() ? List.of() : List.of(single);
+    }
+
+    private File replayFile() {
+        return new File(getDataFolder(), "replay-guard.txt");
+    }
+
+    // what the guard remembered before the restart, so a captured vote cannot simply wait for one
+    private void restoreReplays() {
+        File file = replayFile();
+        if (!file.isFile()) {
+            return;
+        }
+        try {
+            replays.restore(Files.readAllLines(file.toPath(), StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException unreadable) {
+            getLogger().warning("Could not read replay-guard.txt (" + unreadable + "). Votes received"
+                    + " before this restart are not protected against being sent again.");
+        }
+    }
+
+    private void saveReplays(boolean async) {
+        ReplayGuard guard = replays;
+        if (guard == null || !guard.takeChanged()) {
+            return;
+        }
+        String content = String.join("\n", guard.snapshot()) + "\n";
+        long sequence = ++replaySaveSequence;
+        Runnable write = () -> {
+            // the shutdown write can meet one still waiting on an async thread; the older one must lose
+            synchronized (replayWriteLock) {
+                if (sequence <= replayWrittenSequence) {
+                    return;
+                }
+                try {
+                    AtomicFiles.write(replayFile().toPath(), content, false);
+                    replayWrittenSequence = sequence;
+                } catch (IOException | RuntimeException failed) {
+                    guard.markChanged();
+                    getLogger().log(Level.WARNING, "Could not save replay-guard.txt; trying again", failed);
+                }
+            }
+        };
+        if (async && isEnabled()) {
+            Bukkit.getScheduler().runTaskAsynchronously(this, write);
+        } else {
+            write.run();
+        }
+    }
+
     // deep keys: Bukkit splits "PlanetMinecraft.com" at the dot and getValues(true) joins it back
     private Map<String, String> loadTokens(ConfigurationSection listener) {
         Map<String, String> tokens = new HashMap<>();
@@ -302,12 +429,21 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 }
             }
         }
-        if (!tokens.containsKey("default")) {
+        if (listener.getBoolean("require-site-token", false)) {
+            tokens.remove("default");
+        } else if (!tokens.containsKey("default")) {
             String generated = new BigInteger(130, new SecureRandom()).toString(32);
-            getConfig().set("listener.tokens.default", generated);
-            saveConfig();
             tokens.put("default", generated);
-            getLogger().info("Generated a v2 token; it is in config.yml under listener.tokens.default.");
+            // Only ever write config.yml when what is in memory really is the file. Saving a config
+            // that failed to parse would replace the owner's file with little more than this token.
+            if (configProblem().isEmpty()) {
+                getConfig().set("listener.tokens.default", generated);
+                saveConfig();
+                getLogger().info("Generated a v2 token; it is in config.yml under listener.tokens.default.");
+            } else {
+                getLogger().warning("config.yml cannot be read, so the generated v2 token was not saved"
+                        + " and only lasts until the next restart.");
+            }
         }
         return Map.copyOf(tokens);
     }

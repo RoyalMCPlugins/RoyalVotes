@@ -15,6 +15,7 @@ import org.bukkit.entity.Player;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 
 public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
 
@@ -31,8 +32,10 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
         String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
             case "reload" -> {
-                plugin.reload();
-                say(sender, plugin.message("admin.reloaded", "listener", plugin.listenerSummary()));
+                Optional<String> broken = plugin.reload();
+                say(sender, broken.isPresent()
+                        ? plugin.message("admin.reload-failed", "error", broken.get())
+                        : plugin.message("admin.reloaded", "listener", plugin.listenerSummary()));
             }
             case "status" -> {
                 say(sender, plugin.message("admin.status.header", "version", plugin.getPluginMeta().getVersion()));
@@ -52,7 +55,7 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                 }
                 // same path as a real vote: exercises the queue, rewards and VotifierEvent (battlepass tasks)
                 String service = args.length > 2 ? args[2] : "fakevote";
-                VoteService.Received result = plugin.votes().receive(new Vote(service, args[1], "127.0.0.1",
+                VoteService.Received result = plugin.votes().receiveFromCommand(new Vote(service, args[1], "127.0.0.1",
                         String.valueOf(System.currentTimeMillis() / 1000)));
                 say(sender, switch (result) {
                     case DELIVERED -> plugin.message("admin.fakevote.sent", "player", args[1], "service", service);
@@ -81,7 +84,7 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
             case "party" -> {
                 if (args.length >= 2 && args[1].equalsIgnoreCase("start")) {
                     plugin.store().partyCount(0);
-                    plugin.votes().startParty();
+                    plugin.votes().startPartyFromCommand();
                     say(sender, plugin.message("admin.party.started"));
                 } else if (args.length >= 3 && args[1].equalsIgnoreCase("set")) {
                     try {

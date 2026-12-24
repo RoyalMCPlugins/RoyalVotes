@@ -32,15 +32,39 @@ listener:
   #     (playit.gg, ngrok, Docker NAT), since every connection then comes from
   #     one address.
   #   connection-timeout-ms: time a connection gets, in total, to send its vote.
-  max-connections: 16
-  max-connections-per-ip: 6
+  #   max-connections-per-ip-per-minute: connections one address may open in a
+  #     minute (0 = no limit); more are closed at once, before any work is done
+  #     for them. Raise it if one site really sends you more votes than that.
+  #     Behind a tunnel or TCP proxy set this to 0 as well.
+  #   max-v1-decrypts-per-second: v1 votes decrypted per second, from everyone
+  #     together (0 = no limit). Decrypting is the one costly thing a stranger
+  #     can make the server do, and this caps it at a sliver of one CPU core.
+  #     Past the cap a v1 vote waits its turn; if the port is flooded for longer
+  #     than connection-timeout-ms, v1 votes can be lost (a warning is logged).
+  # An "address" here is one IPv4 address, or one IPv6 /64 (a single customer).
+  max-connections: 64
+  max-connections-per-ip: 4
   connection-timeout-ms: 5000
+  max-connections-per-ip-per-minute: 60
+  max-v1-decrypts-per-second: 50
+  # If you know the addresses your vote sites send from, list them and nothing
+  # else can connect. Single addresses or ranges: ["203.0.113.7", "198.51.100.0/24"].
+  # Empty accepts connections from anywhere.
+  allowed-addresses: []
   # A vote with the same site, player and timestamp as one already received
   # within the window (in minutes, default 2880 = 48 hours) is ignored. Stops a
   # captured v1 vote being sent again for another reward, and a site that resends
-  # a vote from paying it twice. Votes with no timestamp (blank or 0) are never
-  # treated as repeats. 0 turns it off.
+  # a vote from paying it twice. A v1 vote whose own timestamp is further from now
+  # than the window is refused too, so an old captured vote cannot be sent again
+  # once the plugin has forgotten it. What is remembered is kept across restarts
+  # in replay-guard.txt. 0 turns all of this off.
   replay-window-minutes: 2880
+  # Some sites send v1 votes with no timestamp (blank or 0), or one in a format
+  # that cannot be read. Nothing tells such a vote from a copy of itself, so one
+  # site may send one vote per player within this many minutes, and further ones
+  # are ignored with a warning in the log. Keep it well below how often your sites
+  # let a player vote. 0 counts every such vote, as versions before this did.
+  replay-no-timestamp-cooldown-minutes: 60
   # The original Votifier protocol, which most vote sites still use. The key to
   # paste into the site is plugins/RoyalVotes/rsa/public.key (created on first run).
   v1-enabled: true
@@ -52,6 +76,11 @@ listener:
   #   PlanetMinecraft.com: "some-other-token"
   tokens:
     default: ""
+  # true accepts v2 votes only from sites that have their own token above; the
+  # shared "default" token is then ignored and no longer generated. Without this,
+  # a site holding the default token can send votes under any other site's name
+  # that has no token of its own.
+  require-site-token: false
 
 # Votes for players who are offline wait here and are paid out when they join.
 # The standard vote event is fired then too, so plugins that only count votes for
@@ -180,6 +209,7 @@ messages:
   admin:
     usage: "&cUsage: /%label% <reload|status|fakevote|stats|party>"
     reloaded: "&aReloaded. &7Listener: %listener%"
+    reload-failed: "&cconfig.yml cannot be read, so nothing was reloaded and the file was left as it is: &f%error%"
     status:
       header: "&6RoyalVotes &7%version%"
       listener: "&7Listener: &f%listener%"
