@@ -19,6 +19,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: No dev build of royal-common on main
+        if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
+        run: |
+          if grep -Eq -- '<version>[^<]*-dev\.|royal-common-dev' pom.xml; then
+            echo "::error::pom.xml still uses a royal-common dev build"; exit 1
+          fi
+
       - name: Set up JDK 25
         uses: actions/setup-java@v6
         with:
