@@ -75,7 +75,8 @@ public final class VoteProtocol {
      * As {@link #read}, also saying which protocol the vote used.
      *
      * @param v1Budget asked once per v1 packet, after it has been read and before the RSA decrypt, which
-     *                 is the one costly step an unauthenticated client can cause; false refuses the vote
+     *                 is the one costly step an unauthenticated client can cause; it may block until
+     *                 there is room, and false refuses the vote
      */
     public static Incoming receive(InputStream in, OutputStream out, String challenge, PrivateKey rsaKey,
                                    Function<String, String> tokenLookup, BooleanSupplier v1Budget)
@@ -117,8 +118,8 @@ public final class VoteProtocol {
             throw new VoteException("v1 vote was " + (read + head.length) + " bytes, expected " + V1_BLOCK);
         }
         if (!budget.getAsBoolean()) {
-            throw new VoteException("v1 vote refused: too many v1 votes arrived this second"
-                    + " (listener.max-v1-decrypts-per-second)");
+            throw new VoteException("v1 vote refused: more v1 votes are arriving than"
+                    + " listener.max-v1-decrypts-per-second allows");
         }
         String text;
         try {

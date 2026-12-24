@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -370,30 +371,42 @@ class VoteServerTest {
         assertEquals(3, received.size());
     }
 
+    // A burst past the cap waits for its turn instead of being lost: a v1 site gets no reply and never
+    // sends its vote again. 1 + 2/s means the third of three votes needs about half a second.
     @Test
-    void v1DecryptsAreCappedButV2StillGetsThrough() throws Exception {
+    void v1VotesPastTheDecryptCapAreDelayedNotDropped() throws Exception {
         KeyPair keys = rsaKeys();
-        start(new VoteServer.Limits(8, 0, 5000, 0, 2, null), keys, null);
-        // garbage that is not v2: each one would cost an RSA decrypt
-        byte[] garbage = new byte[256];
-        java.util.Arrays.fill(garbage, (byte) 0x41);
-        sendRaw(garbage);
-        sendRaw(garbage);
-        // The budget for this second is spent, so a valid v1 vote is refused without decrypting. Sent
-        // back to back on loopback these fit well inside the second; a slow machine only makes the
-        // budget refill, which the upper bound below allows for.
-        String stamp = String.valueOf(System.currentTimeMillis() / 1000);
-        for (int i = 0; i < 6; i++) {
-            sendRaw(v1(keys, "Steve" + i, stamp));
+        start(new VoteServer.Limits(8, 0, 20_000, 0, 2, null), keys, null);
+        long started = System.nanoTime();
+        for (int i = 0; i < 4; i++) {
+            sendRaw(v1(keys, "Steve" + i, "0"));
+        }
+        for (int i = 0; i < 4; i++) {
+            awaitVote();
+        }
+        // two at once, then one per half second; only ever slower on a busy machine
+        assertTrue(millisSince(started) >= 900, "the cap did not hold: " + millisSince(started) + " ms");
+    }
+
+    @Test
+    void v1VoteIsRefusedWhenNoPermitComesBeforeItsDeadlineButV2GetsThrough() throws Exception {
+        KeyPair keys = rsaKeys();
+        // one permit a second and a 300 ms deadline: junk takes the permit, the vote cannot wait for the next
+        start(new VoteServer.Limits(8, 0, 300, 0, 1, null), keys, null);
+        byte[] junk = new byte[256];
+        Arrays.fill(junk, (byte) 0x41);
+        byte[] vote = v1(keys, "Steve", "0");
+        try (Socket first = connect(); Socket second = connect()) {
+            assertNotNull(greeting(first));
+            assertNotNull(greeting(second));
+            first.getOutputStream().write(junk);
+            assertTrue(closedByServer(first));       // handled, so the permit is gone
+            second.getOutputStream().write(vote);
+            assertTrue(closedByServer(second));
         }
         assertEquals("{\"status\":\"ok\"}", sendV2(connect(), "Alex", 5));
-        List<Vote> votes = new ArrayList<>();
-        Vote vote;
-        while ((vote = received.poll(500, TimeUnit.MILLISECONDS)) != null) {
-            votes.add(vote);
-        }
-        assertTrue(votes.stream().anyMatch(v -> v.getUsername().equals("Alex")), "the v2 vote was lost");
-        assertTrue(votes.size() < 7, "every v1 vote was decrypted despite the budget");
+        assertEquals("Alex", awaitVote().getUsername());
+        assertTrue(received.isEmpty(), "a v1 vote was decrypted without a permit");
     }
 
     @Test

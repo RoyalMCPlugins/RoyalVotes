@@ -11,7 +11,7 @@ import java.util.function.LongSupplier;
  */
 public final class RateLimiter<K> {
 
-    private static final int DEFAULT_MAX_KEYS = 4096;
+    private static final int DEFAULT_MAX_KEYS = 65_536;
 
     // whole nanoseconds of earned time rather than fractional permits, so nothing is lost to rounding
     private static final class Bucket {
@@ -25,6 +25,8 @@ public final class RateLimiter<K> {
     private final int maxKeys;
     private final LongSupplier nanoClock;
     private final Map<K, Bucket> buckets = new HashMap<>();
+    private boolean purged;
+    private long lastPurge;
 
     public RateLimiter(int permits, long windowNanos) {
         this(permits, windowNanos, DEFAULT_MAX_KEYS, System::nanoTime);
@@ -47,11 +49,14 @@ public final class RateLimiter<K> {
         long now = nanoClock.getAsLong();
         Bucket bucket = buckets.get(key);
         if (bucket == null) {
-            if (buckets.size() >= maxKeys) {
+            // the purge walks every key, so while the map stays full it runs at most once per permit time
+            if (buckets.size() >= maxKeys && (!purged || now - lastPurge >= costNanos)) {
+                purged = true;
+                lastPurge = now;
                 buckets.values().removeIf(old -> now - old.last >= fullNanos - old.credit);
-                if (buckets.size() >= maxKeys) {
-                    return true;
-                }
+            }
+            if (buckets.size() >= maxKeys) {
+                return true;
             }
             bucket = new Bucket();
             bucket.credit = fullNanos;

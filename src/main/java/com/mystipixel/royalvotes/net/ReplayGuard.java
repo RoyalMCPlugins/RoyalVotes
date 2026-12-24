@@ -7,7 +7,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.Iterator;
@@ -32,7 +36,16 @@ import java.util.function.LongSupplier;
  */
 public final class ReplayGuard {
 
-    public static final int DEFAULT_MAX_ENTRIES = 10_000;
+    public static final int DEFAULT_MAX_ENTRIES = 50_000;
+
+    // how long a v1 vote is remembered when its timestamp cannot be read, so cannot be checked for age
+    private static final long UNREADABLE_MEMORY_MILLIS = 30L * 24 * 60 * 60 * 1000;
+    // formats seen from vote sites besides epoch numbers and ISO-8601
+    private static final List<DateTimeFormatter> OTHER_FORMATS = List.of(
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT),
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z", Locale.ROOT),
+            DateTimeFormatter.ofPattern("EEE MMM dd HH:mm:ss zzz yyyy", Locale.ROOT),
+            DateTimeFormatter.RFC_1123_DATE_TIME);
 
     // a timestamp is only believed if it lands in this range; anything else is "no usable timestamp"
     private static final long PLAUSIBLE_FROM = Instant.parse("2005-01-01T00:00:00Z").toEpochMilli();
@@ -104,8 +117,9 @@ public final class ReplayGuard {
     }
 
     /**
-     * When the site says the vote was cast, in epoch milliseconds: epoch seconds, epoch milliseconds or
-     * an ISO-8601 date-time. Empty for blank, "0" (which some sites send), or anything else.
+     * When the site says the vote was cast, in epoch milliseconds: epoch seconds, epoch milliseconds, an
+     * ISO-8601 date-time (read as UTC when it names no zone) or one of a few other common date formats.
+     * Empty for blank, "0" (which some sites send), or anything else.
      */
     static OptionalLong sentAt(String timestamp) {
         String text = timestamp == null ? "" : timestamp.trim();
@@ -117,14 +131,39 @@ public final class ReplayGuard {
             long number = Long.parseLong(text);
             millis = plausible(number) ? number : number * 1000;
         } else {
+            Instant parsed = parseDate(text);
+            if (parsed == null) {
+                return OptionalLong.empty();
+            }
             try {
-                millis = (text.endsWith("Z") ? Instant.parse(text) : OffsetDateTime.parse(text).toInstant())
-                        .toEpochMilli();
-            } catch (DateTimeException unknownFormat) {
+                millis = parsed.toEpochMilli();
+            } catch (ArithmeticException outOfRange) {
                 return OptionalLong.empty();
             }
         }
         return plausible(millis) ? OptionalLong.of(millis) : OptionalLong.empty();
+    }
+
+    private static Instant parseDate(String text) {
+        String iso = text.length() > 10 && text.charAt(10) == ' ' ? text.replaceFirst(" ", "T") : text;
+        try {
+            return OffsetDateTime.parse(iso).toInstant();
+        } catch (DateTimeException notOffset) {
+            // next format
+        }
+        try {
+            return LocalDateTime.parse(iso).toInstant(ZoneOffset.UTC);
+        } catch (DateTimeException notLocal) {
+            // next format
+        }
+        for (DateTimeFormatter format : OTHER_FORMATS) {
+            try {
+                return ZonedDateTime.parse(text, format).toInstant();
+            } catch (DateTimeException notThis) {
+                // next format
+            }
+        }
+        return null;
     }
 
     private static boolean plausible(long millis) {
@@ -157,16 +196,29 @@ public final class ReplayGuard {
             long forgetAt = Math.max(now, sent.getAsLong()) + window;
             return remember(key(vote), now, forgetAt) ? Verdict.NEW : Verdict.REPEAT;
         }
+        // No timestamp that can be checked for age. If it at least says something, the exact same vote
+        // is remembered for much longer than the window, since nothing else will ever turn it away.
+        boolean blank = timestamp.isEmpty() || timestamp.equals("0");
+        if (!blank && isRemembered(key(vote), now)) {
+            return Verdict.REPEAT;
+        }
         long cooldown = cooldownMillis;
         if (cooldown > 0) {
             String key = "no-timestamp\n" + vote.getServiceName() + '\n'
                     + String.valueOf(vote.getUsername()).trim().toLowerCase(Locale.ROOT);
-            return remember(key, now, now + cooldown) ? Verdict.NEW : Verdict.TOO_SOON;
+            if (!remember(key, now, now + cooldown)) {
+                return Verdict.TOO_SOON;
+            }
         }
-        if (timestamp.isEmpty() || timestamp.equals("0")) {
-            return Verdict.NEW;
+        if (!blank) {
+            remember(key(vote), now, now + Math.max(window, UNREADABLE_MEMORY_MILLIS));
         }
-        return remember(key(vote), now, now + window) ? Verdict.NEW : Verdict.REPEAT;
+        return Verdict.NEW;
+    }
+
+    private synchronized boolean isRemembered(String key, long now) {
+        Long forgetAt = seen.get(hash(key));
+        return forgetAt != null && forgetAt > now;
     }
 
     /** True the first time a key is seen within the window; false for a repeat. */
@@ -199,6 +251,11 @@ public final class ReplayGuard {
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 is required of every JVM", impossible);
         }
+    }
+
+    /** Ask for another save, after one that {@link #takeChanged} announced has failed. */
+    public synchronized void markChanged() {
+        changed = true;
     }
 
     /** True once after anything new was remembered, so the caller knows a save is worth doing. */

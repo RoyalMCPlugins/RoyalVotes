@@ -42,6 +42,8 @@ public final class VoteStore {
 
     // repeating a failed write every few seconds must not repeat the stack trace that often
     private static final long FAILURE_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final String FORMAT_KEY = "format";
+    private static final String COMPLETE_KEY = "complete";
     private static final DateTimeFormatter BROKEN_SUFFIX = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
     /** What {@link #load} found on disk. */
@@ -112,11 +114,32 @@ public final class VoteStore {
             return Loaded.OK;
         }
         try {
-            read(ConfigFiles.parse(file));
+            YamlConfiguration yaml = ConfigFiles.parse(file);
+            String cutShort = cutShort(yaml);
+            if (cutShort != null) {
+                return recover(cutShort);
+            }
+            read(yaml);
             return Loaded.OK;
         } catch (IOException | InvalidConfigurationException | RuntimeException broken) {
             return recover(describe(broken));
         }
+    }
+
+    /**
+     * A file can be valid YAML and still not be what was saved: empty, or cut off at a line boundary.
+     * Loading that as the data would wipe or shrink everything at the next save. Files written since
+     * the markers exist say so at the top and are complete only with the last line present; a file with
+     * nothing in it is never something this plugin wrote. Null when the file looks whole.
+     */
+    private static String cutShort(YamlConfiguration yaml) {
+        if (yaml.getKeys(false).isEmpty()) {
+            return "the file is empty";
+        }
+        if (yaml.getInt(FORMAT_KEY, 1) >= 2 && !yaml.getBoolean(COMPLETE_KEY, false)) {
+            return "the file is cut off before its last line";
+        }
+        return null;
     }
 
     private Loaded recover(String problem) {
@@ -125,6 +148,11 @@ public final class VoteStore {
         if (backup.isFile()) {
             try {
                 previous = ConfigFiles.parse(backup);
+                String cutShort = cutShort(previous);
+                if (cutShort != null) {
+                    previous = null;
+                    logger.severe("data.yml.bak cannot be used either (" + cutShort + ").");
+                }
             } catch (IOException | InvalidConfigurationException | RuntimeException alsoBroken) {
                 logger.severe("data.yml.bak cannot be read either (" + describe(alsoBroken) + ").");
             }
@@ -421,6 +449,8 @@ public final class VoteStore {
 
     private static String serialise(Snapshot snapshot) {
         YamlConfiguration yaml = new YamlConfiguration();
+        // first and last key: see cutShort()
+        yaml.set(FORMAT_KEY, 2);
         yaml.set("party.count", snapshot.partyCount());
         for (StatsRow entry : snapshot.stats()) {
             String base = "players." + entry.uuid();
@@ -447,6 +477,7 @@ public final class VoteStore {
             }
             queued.set(entry.getKey().replace('.', '~'), votes);
         }
+        yaml.set(COMPLETE_KEY, true);
         return yaml.saveToString();
     }
 

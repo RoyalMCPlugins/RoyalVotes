@@ -19,6 +19,7 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,7 +52,8 @@ public final class VoteService {
     private int maxQueued;
     private final Set<QueuedBatch> inFlight = ConcurrentHashMap.newKeySet();
     // joined, but offline.join-delay-ticks have not passed yet
-    private final Set<UUID> joining = new HashSet<>();
+    // counted, not a set: a quit and rejoin inside the delay leaves two join tasks running
+    private final Map<UUID, Integer> joining = new HashMap<>();
     private long expireMillis;
     private Reward voteReward = Reward.NONE;
     private final Map<String, Reward> serviceRewards = new LinkedHashMap<>();
@@ -163,7 +165,7 @@ public final class VoteService {
         Player player = Bukkit.getPlayerExact(username);
         // A player still inside the join delay is treated as offline: the plugins the delay waits for
         // may not have their data loaded yet. The join task pays the vote with the rest of the queue.
-        boolean joiningNow = player != null && joining.contains(player.getUniqueId());
+        boolean joiningNow = player != null && joining.containsKey(player.getUniqueId());
         if (player != null && !joiningNow) {
             deliver(player, pending);
             return Received.DELIVERED;
@@ -185,11 +187,11 @@ public final class VoteService {
 
     /** From join until {@link #joinDelayOver}: votes that arrive in between wait for the join task. */
     public void joinDelayStarted(UUID uuid) {
-        joining.add(uuid);
+        joining.merge(uuid, 1, Integer::sum);
     }
 
     public void joinDelayOver(UUID uuid) {
-        joining.remove(uuid);
+        joining.computeIfPresent(uuid, (id, tasks) -> tasks <= 1 ? null : tasks - 1);
     }
 
     /** Whether a vote received today is waiting in the player's queue, i.e. is about to be paid. */

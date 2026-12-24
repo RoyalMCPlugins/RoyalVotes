@@ -78,11 +78,12 @@ The vote port is reachable by anyone who can reach your server, so:
   send the whole vote at once, so the defaults do not affect them. New installs start at 64
   connections and 4 per address; a `config.yml` from an older version keeps its 16 and 6, and 64 and 4
   are worth copying over, since with 16 and 6 three addresses can hold every slot.
-- **Floods are cut off before they cost anything.** One address may open
-  `listener.max-connections-per-ip-per-minute` (60) connections a minute; more are closed before
-  any work is done for them. v1 votes have to be decrypted before the plugin can tell a real one from
-  junk, so `listener.max-v1-decrypts-per-second` (20) caps that for everyone together. An address is
-  one IPv4 address or one IPv6 /64.
+- **Floods are limited.** One address may open `listener.max-connections-per-ip-per-minute` (60)
+  connections a minute; more are closed before any work is done for them. v1 votes have to be
+  decrypted before the plugin can tell a real one from junk, so `listener.max-v1-decrypts-per-second`
+  (50) caps that for everyone together. Past the cap a v1 vote waits its turn, and is only lost if
+  the flood lasts longer than its connection timeout; the log says so. An address is one IPv4
+  address or one IPv6 /64.
 - **Behind a tunnel or TCP proxy** (playit.gg, ngrok, Docker NAT) every connection comes from one
   address: set `max-connections-per-ip` and `max-connections-per-ip-per-minute` to 0.
 - **If you know where your vote sites send from,** list those addresses or ranges in
@@ -93,8 +94,8 @@ The vote port is reachable by anyone who can reach your server, so:
   pay twice. A v1 vote whose own timestamp is older than the window is refused, and what was received
   is remembered across restarts (`replay-guard.txt`), so waiting or restarting does not make an old
   packet work again. A v1 vote with no readable timestamp counts once per site and player per
-  `listener.replay-no-timestamp-cooldown-minutes` (720). v2 votes are bound to a one-time challenge
-  per connection.
+  `listener.replay-no-timestamp-cooldown-minutes` (60 on new installs; a `config.yml` without the
+  line keeps counting every such vote). v2 votes are bound to a one-time challenge per connection.
 - **Turn off what you do not use.** If every site of yours supports v2 tokens, set
   `listener.v1-enabled: false`: anyone who has your v1 public key can send votes. With a token per
   site, `listener.require-site-token: true` also switches off the shared `default` token.
@@ -103,7 +104,8 @@ The vote port is reachable by anyone who can reach your server, so:
 
 - A syntax error in `config.yml` (a tab, a bad indent) never costs you the file. `/royalvotes reload`
   reports the line and keeps running on the settings it had; at startup the plugin stops with a
-  message instead of starting on empty settings. Fix the line and reload or restart.
+  message instead of starting on empty settings. Fix the line, then reload (or restart, if the
+  plugin had stopped at startup).
 - `data.yml` is written through a temp file, and the file each save replaces is kept as
   `data.yml.bak`. If `data.yml` cannot be read at startup it is kept as `data.yml.broken-<time>` and
   the backup is loaded; if there is no usable backup the plugin disables itself and leaves the file

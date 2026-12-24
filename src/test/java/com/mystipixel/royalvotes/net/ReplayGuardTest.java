@@ -124,13 +124,31 @@ class ReplayGuardTest {
         for (String timestamp : new String[] {"", "0", "yesterday", "20261201120000", "12"}) {
             Vote first = new Vote("Site-" + timestamp, "Steve", "1.2.3.4", timestamp);
             assertEquals(ReplayGuard.Verdict.NEW, guard.check(first, true), timestamp);
-            assertEquals(ReplayGuard.Verdict.TOO_SOON, guard.check(first, true), timestamp);
+            boolean blank = timestamp.isEmpty() || timestamp.equals("0");
+            assertEquals(blank ? ReplayGuard.Verdict.TOO_SOON : ReplayGuard.Verdict.REPEAT,
+                    guard.check(first, true), timestamp);
+            if (!blank) {
+                assertEquals(ReplayGuard.Verdict.TOO_SOON, guard.check(
+                        new Vote("Site-" + timestamp, "Steve", "1.2.3.4", timestamp + "1"), true));
+            }
             // another player, or another site, is another vote
             assertEquals(ReplayGuard.Verdict.NEW,
                     guard.check(new Vote("Site-" + timestamp, "Alex", "1.2.3.4", timestamp), true));
         }
         now.addAndGet(12 * HOUR);
         assertEquals(ReplayGuard.Verdict.NEW, guard.check(new Vote("Site-", "Steve", "1.2.3.4", ""), true));
+    }
+
+    // it can never be refused for its age, so it has to stay remembered well past the window
+    @Test
+    void v1VoteWithAnUnreadableTimestampIsStillARepeatAfterTheWindow() {
+        for (long cooldown : new long[] {0, HOUR}) {
+            ReplayGuard guard = guardAt(cooldown);
+            Vote captured = vote("yesterday");
+            assertEquals(ReplayGuard.Verdict.NEW, guard.check(captured, true));
+            now.addAndGet(20 * 24 * HOUR);
+            assertEquals(ReplayGuard.Verdict.REPEAT, guard.check(captured, true));
+        }
     }
 
     @Test
@@ -148,7 +166,13 @@ class ReplayGuardTest {
         assertEquals(NOW, ReplayGuard.sentAt(" " + NOW + " ").orElseThrow());
         assertEquals(NOW, ReplayGuard.sentAt("2026-12-01T00:00:00Z").orElseThrow());
         assertEquals(NOW, ReplayGuard.sentAt("2026-12-01T01:00:00+01:00").orElseThrow());
-        for (String unusable : new String[] {null, "", "0", "12", "-5", "20261201120000", "yesterday",
+        for (String date : new String[] {"2026-12-01T00:00:00", "2026-12-01 00:00:00", "2026-12-01T00:00:00.000Z",
+                "2026-12-01 00:00:00 +0000", "2026-11-30 19:00:00 -0500", "2026-12-01 00:00:00 UTC",
+                "Tue Dec 01 00:00:00 UTC 2026", "Tue, 1 Dec 2026 00:00:00 GMT"}) {
+            assertEquals(NOW, ReplayGuard.sentAt(date).orElseThrow(
+                    () -> new AssertionError("not read: " + date)), date);
+        }
+        for (String unusable : new String[] {"+1000000000-12-31T23:59:59Z", null, "", "0", "12", "-5", "20261201120000", "yesterday",
                 "999999999999999999999999", "2026-12-01"}) {
             assertTrue(ReplayGuard.sentAt(unusable).isEmpty(), String.valueOf(unusable));
         }

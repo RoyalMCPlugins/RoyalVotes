@@ -58,6 +58,8 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
     // outlives listener restarts, so a /royalvotes reload does not reopen the replay window
     private ReplayGuard replays;
     private final Object replayWriteLock = new Object();
+    private long replaySaveSequence;
+    private long replayWrittenSequence;
     private VotesExpansion expansion;
     private Metrics metrics;
     private enum ListenerState { NOT_STARTED, DISABLED, LISTENING, FAILED }
@@ -83,8 +85,8 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         Optional<String> broken = configProblem();
         if (broken.isPresent()) {
             // Bukkit would hand us an empty config here: every reward gone, and a token written over the file.
-            getLogger().severe("config.yml has a syntax error (" + broken.get() + "). RoyalVotes is not"
-                    + " starting, and the file has been left exactly as it is. Fix that line and restart.");
+            getLogger().severe("config.yml cannot be read (" + broken.get() + "). RoyalVotes is not"
+                    + " starting, and the file has been left exactly as it is. Fix it and restart.");
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -122,9 +124,11 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             votes.expireQueue();
             store.saveIfDirty(true);
-            saveReplays(true);
         }, HOUSEKEEPING_TICKS, HOUSEKEEPING_TICKS);
-        Bukkit.getScheduler().runTaskTimer(this, () -> store.saveIfDirty(true), SAVE_TICKS, SAVE_TICKS);
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            store.saveIfDirty(true);
+            saveReplays(true);
+        }, SAVE_TICKS, SAVE_TICKS);
 
         setupMetrics();
         getLogger().info("RoyalVotes enabled, " + votes.rewardCount() + " reward(s) configured.");
@@ -262,7 +266,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
     public Optional<String> reload() {
         Optional<String> broken = configProblem();
         if (broken.isPresent()) {
-            getLogger().severe("config.yml has a syntax error (" + broken.get() + "). Nothing was"
+            getLogger().severe("config.yml cannot be read (" + broken.get() + "). Nothing was"
                     + " reloaded and the file was left as it is.");
             return broken;
         }
@@ -304,7 +308,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         }
 
         int perAddress = config.getInt("max-connections-per-ip", VoteServer.Limits.DEFAULT.maxPerAddress());
-        AddressRules.AllowList allowed = AddressRules.AllowList.parse(config.getStringList("allowed-addresses"),
+        AddressRules.AllowList allowed = AddressRules.AllowList.parse(allowedAddresses(config),
                 entry -> getLogger().warning("listener.allowed-addresses: '" + entry + "' is not an IP"
                         + " address or a range like 203.0.113.0/24; skipped."));
         if (allowed != null && allowed.size() == 0) {
@@ -322,7 +326,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 config.getInt("max-v1-decrypts-per-second", VoteServer.Limits.DEFAULT.v1DecryptsPerSecond()),
                 allowed);
         long window = Math.max(0, config.getLong("replay-window-minutes", 2880)) * 60_000L;
-        long cooldown = Math.max(0, config.getLong("replay-no-timestamp-cooldown-minutes", 720)) * 60_000L;
+        long cooldown = Math.max(0, config.getLong("replay-no-timestamp-cooldown-minutes", 0)) * 60_000L;
         if (window == 0) {
             replays = null;
         } else if (replays == null) {
@@ -349,6 +353,24 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // Anything set here must narrow who can connect. getStringList alone would read a single address
+    // written without list brackets as "no list", and that would open the port to everyone.
+    private static List<String> allowedAddresses(ConfigurationSection listener) {
+        Object raw = listener.get("allowed-addresses");
+        if (raw == null) {
+            return List.of();
+        }
+        if (raw instanceof List<?> entries) {
+            List<String> texts = new ArrayList<>();
+            for (Object entry : entries) {
+                texts.add(String.valueOf(entry));
+            }
+            return texts;
+        }
+        String single = String.valueOf(raw).trim();
+        return single.isEmpty() ? List.of() : List.of(single);
+    }
+
     private File replayFile() {
         return new File(getDataFolder(), "replay-guard.txt");
     }
@@ -373,13 +395,19 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             return;
         }
         String content = String.join("\n", guard.snapshot()) + "\n";
+        long sequence = ++replaySaveSequence;
         Runnable write = () -> {
-            // the shutdown write can meet one still running on an async thread
+            // the shutdown write can meet one still waiting on an async thread; the older one must lose
             synchronized (replayWriteLock) {
+                if (sequence <= replayWrittenSequence) {
+                    return;
+                }
                 try {
                     AtomicFiles.write(replayFile().toPath(), content, false);
+                    replayWrittenSequence = sequence;
                 } catch (IOException | RuntimeException failed) {
-                    getLogger().log(Level.WARNING, "Could not save replay-guard.txt", failed);
+                    guard.markChanged();
+                    getLogger().log(Level.WARNING, "Could not save replay-guard.txt; trying again", failed);
                 }
             }
         };

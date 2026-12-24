@@ -34,17 +34,19 @@ listener:
   #   connection-timeout-ms: time a connection gets, in total, to send its vote.
   #   max-connections-per-ip-per-minute: connections one address may open in a
   #     minute (0 = no limit); more are closed at once, before any work is done
-  #     for them. A vote site sends a handful an hour. Behind a tunnel or TCP
-  #     proxy set this to 0 as well.
+  #     for them. Raise it if one site really sends you more votes than that.
+  #     Behind a tunnel or TCP proxy set this to 0 as well.
   #   max-v1-decrypts-per-second: v1 votes decrypted per second, from everyone
   #     together (0 = no limit). Decrypting is the one costly thing a stranger
   #     can make the server do, and this caps it at a sliver of one CPU core.
+  #     Past the cap a v1 vote waits its turn; if the port is flooded for longer
+  #     than connection-timeout-ms, v1 votes can be lost (a warning is logged).
   # An "address" here is one IPv4 address, or one IPv6 /64 (a single customer).
   max-connections: 64
   max-connections-per-ip: 4
   connection-timeout-ms: 5000
   max-connections-per-ip-per-minute: 60
-  max-v1-decrypts-per-second: 20
+  max-v1-decrypts-per-second: 50
   # If you know the addresses your vote sites send from, list them and nothing
   # else can connect. Single addresses or ranges: ["203.0.113.7", "198.51.100.0/24"].
   # Empty accepts connections from anywhere.
@@ -59,10 +61,10 @@ listener:
   replay-window-minutes: 2880
   # Some sites send v1 votes with no timestamp (blank or 0), or one in a format
   # that cannot be read. Nothing tells such a vote from a copy of itself, so one
-  # site may send one vote per player within this many minutes (default 720 =
-  # 12 hours) and further ones are ignored with a warning in the log. Lower it if
-  # a site of yours allows voting more often than that; 0 counts every such vote.
-  replay-no-timestamp-cooldown-minutes: 720
+  # site may send one vote per player within this many minutes, and further ones
+  # are ignored with a warning in the log. Keep it well below how often your sites
+  # let a player vote. 0 counts every such vote, as versions before this did.
+  replay-no-timestamp-cooldown-minutes: 60
   # The original Votifier protocol, which most vote sites still use. The key to
   # paste into the site is plugins/RoyalVotes/rsa/public.key (created on first run).
   v1-enabled: true
@@ -207,7 +209,7 @@ messages:
   admin:
     usage: "&cUsage: /%label% <reload|status|fakevote|stats|party>"
     reloaded: "&aReloaded. &7Listener: %listener%"
-    reload-failed: "&cconfig.yml has a syntax error, so nothing was reloaded and the file was left as it is: &f%error%"
+    reload-failed: "&cconfig.yml cannot be read, so nothing was reloaded and the file was left as it is: &f%error%"
     status:
       header: "&6RoyalVotes &7%version%"
       listener: "&7Listener: &f%listener%"

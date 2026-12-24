@@ -48,7 +48,7 @@ public final class VoteServer {
      */
     public record Limits(int workers, int maxPerAddress, int deadlineMillis, int perAddressPerMinute,
                          int v1DecryptsPerSecond, AddressRules.AllowList allowed) {
-        public static final Limits DEFAULT = new Limits(16, 6, 5000, 60, 20, null);
+        public static final Limits DEFAULT = new Limits(16, 6, 5000, 60, 50, null);
 
         public Limits {
             workers = Math.max(1, workers);
@@ -66,6 +66,7 @@ public final class VoteServer {
 
     // refused connections and votes are worth a line outside debug, but not one line each
     private static final long REFUSAL_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final long V1_BUDGET_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
 
     private final Logger logger;
     private final String host;
@@ -283,7 +284,7 @@ public final class VoteServer {
             out.flush();
 
             VoteProtocol.Incoming incoming = VoteProtocol.receive(in, out, challenge, rsaKey, tokenLookup,
-                    () -> v1Rate == null || v1Rate.tryAcquire(Boolean.TRUE));
+                    () -> awaitV1Budget(deadline, remote));
             Vote vote = incoming.vote();
             ReplayGuard.Verdict verdict = replays == null ? ReplayGuard.Verdict.NEW
                     : replays.check(vote, incoming.v1());
@@ -315,6 +316,33 @@ public final class VoteServer {
         } catch (RuntimeException unexpected) {
             logger.log(Level.WARNING, "Unexpected error handling a vote from " + remote, unexpected);
         }
+    }
+
+    /**
+     * Wait for room in the v1 decrypt budget, for as long as the connection has left. A v1 site gets no
+     * reply and will not send its vote again, so under a flood a real vote is delayed here rather than
+     * thrown away; it is only refused when the whole deadline passes without a free permit.
+     */
+    private boolean awaitV1Budget(long deadline, String remote) {
+        if (v1Rate == null) {
+            return true;
+        }
+        while (!v1Rate.tryAcquire(Boolean.TRUE)) {
+            if (!running || deadline - System.nanoTime() <= V1_BUDGET_POLL_NANOS) {
+                refusal("v1-budget", "Refused a v1 vote from " + remote + ": more v1 packets are arriving"
+                        + " than listener.max-v1-decrypts-per-second (" + limits.v1DecryptsPerSecond()
+                        + ") allows, which usually means the port is being flooded. Real v1 votes may be"
+                        + " lost while this lasts; v2 votes are not affected.");
+                return false;
+            }
+            try {
+                TimeUnit.NANOSECONDS.sleep(V1_BUDGET_POLL_NANOS);
+            } catch (InterruptedException stopping) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 
     // what a site sent, made safe for one log line

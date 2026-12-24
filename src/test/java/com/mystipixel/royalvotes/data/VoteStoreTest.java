@@ -137,6 +137,36 @@ class VoteStoreTest {
         assertTrue(brokenCopies().isEmpty());
     }
 
+    // both are valid YAML, so parsing alone does not catch them; the next save would then have
+    // copied the damaged file over the only good backup
+    @Test
+    void emptyOrCutOffFileFallsBackToTheBackup() throws IOException {
+        VoteStore first = saved(12);
+        first.stats(STEVE, "Steve").total(13);
+        first.markDirty();
+        first.saveIfDirty(false);
+        first.close();
+        String whole = Files.readString(data());
+        String backup = Files.readString(folder.resolve("data.yml.bak"));
+        String cut = whole.substring(0, whole.indexOf("pending:"));
+        for (String damaged : new String[] {"", "\n", cut}) {
+            Files.writeString(data(), damaged);
+            Files.writeString(folder.resolve("data.yml.bak"), backup);
+            VoteStore store = open();
+            assertEquals(VoteStore.Loaded.FROM_BACKUP, store.load(), "[" + damaged + "]");
+            assertEquals(12, store.peek(STEVE).total());
+            assertEquals(1, store.pendingCount("Alex"));
+            assertEquals(backup, Files.readString(folder.resolve("data.yml.bak")));
+            store.close();
+        }
+    }
+
+    @Test
+    void emptyFileWithoutABackupIsNotTakenAsNoData() throws IOException {
+        Files.writeString(data(), "");
+        assertEquals(VoteStore.Loaded.UNREADABLE, open().load());
+    }
+
     @Test
     void eachSaveKeepsThePreviousFileAsBackup() throws IOException {
         VoteStore store = saved(12);
