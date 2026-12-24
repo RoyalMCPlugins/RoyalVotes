@@ -5,6 +5,7 @@ import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.PlayerStats;
 import com.mystipixel.royalvotes.data.Streaks;
 import com.mystipixel.royalvotes.data.VoteStore;
+import com.mystipixel.royalvotes.hook.RewardCoins;
 import com.mystipixel.royalvotes.reward.Reward;
 import com.mystipixel.royalvotes.reward.Thresholds;
 import com.mystipixel.royalvotes.util.Text;
@@ -49,6 +50,7 @@ public final class VoteService {
     private final RoyalVotesPlugin plugin;
     private final VoteStore store;
     private final SkyblockSave skyblock;
+    private final RewardCoins coins;
 
     private ZoneId zone = ZoneId.systemDefault();
     private int maxQueued;
@@ -76,6 +78,10 @@ public final class VoteService {
         this.plugin = plugin;
         this.store = store;
         this.skyblock = SkyblockSave.register(plugin);
+        this.coins = new RewardCoins(plugin);
+        if (coins.active()) {
+            plugin.getLogger().info("EconGuard detected: coins paid by vote rewards are reported to it.");
+        }
     }
 
     public void reload(FileConfiguration config) {
@@ -347,6 +353,22 @@ public final class VoteService {
         values.put("streak", String.valueOf(stats.streak()));
         values.put("best_streak", String.valueOf(stats.bestStreak()));
 
+        double before = coins.before(player);
+        try {
+            payRewards(player, vote, stats, newStreakDay, values);
+        } finally {
+            coins.paid(player, before, "reward", vote.service(), null);
+        }
+
+        // Last, so a listener that throws cannot cost the player the rewards above.
+        Vote event = new Vote(vote.service(), player.getName(), vote.address(),
+                String.valueOf(vote.receivedAt() / 1000));
+        Bukkit.getPluginManager().callEvent(new VotifierEvent(event));
+        plugin.forwardToLibreforge(event);
+    }
+
+    private void payRewards(Player player, PendingVote vote, PlayerStats stats, boolean newStreakDay,
+                            Map<String, String> values) {
         serviceRewards.getOrDefault(vote.service().toLowerCase(), voteReward).give(player, values);
         for (Bonus bonus : bonuses) {
             if (ThreadLocalRandom.current().nextDouble(100) < bonus.chance()) {
@@ -362,12 +384,6 @@ public final class VoteService {
         for (Reward reward : milestoneRewards.matching(stats.total())) {
             reward.give(player, values);
         }
-
-        // Last, so a listener that throws cannot cost the player the rewards above.
-        Vote event = new Vote(vote.service(), player.getName(), vote.address(),
-                String.valueOf(vote.receivedAt() / 1000));
-        Bukkit.getPluginManager().callEvent(new VotifierEvent(event));
-        plugin.forwardToLibreforge(event);
     }
 
     private void countTowardsParty() {
@@ -400,7 +416,12 @@ public final class VoteService {
             }
         }
         for (Player online : List.copyOf(Bukkit.getOnlinePlayers())) {
-            partyPlayerReward.give(online, Map.of("player", online.getName()));
+            double before = coins.before(online);
+            try {
+                partyPlayerReward.give(online, Map.of("player", online.getName()));
+            } finally {
+                coins.paid(online, before, "party-reward", null, null);
+            }
         }
     }
 
