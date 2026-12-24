@@ -6,67 +6,83 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RewardCoinsTest {
 
+    private final UUID id = UUID.randomUUID();
+    private boolean online = true;
     private final Player player = (Player) Proxy.newProxyInstance(getClass().getClassLoader(),
-            new Class<?>[]{Player.class}, (proxy, method, args) -> null);
+            new Class<?>[]{Player.class}, (proxy, method, args) -> switch (method.getName()) {
+                case "isOnline" -> online;
+                case "getUniqueId" -> id;
+                default -> null;
+            });
     private final List<String> reported = new ArrayList<>();
-    private double balance;
+    private double balance = 100.1;
 
     private RewardCoins coins(boolean econGuard) {
         return new RewardCoins(() -> econGuard, p -> balance,
-                (p, action, amount, after, item, note) -> reported.add(action + " " + amount + " " + after + " " + item));
-    }
-
-    private void reward(RewardCoins coins, double from, double to) {
-        balance = from;
-        double before = coins.before(player);
-        balance = to;
-        coins.paid(player, before, "reward", "x", null);
+                (p, action, amount, after, item) -> reported.add(action + " " + amount + " " + after + " " + item), Logger.getAnonymousLogger());
     }
 
     @Test
     void reportsExactlyWhatTheRewardPaid() {
-        reward(coins(true), 100.1, 100.3);
+        coins(true).measure(player, "reward", "x", () -> balance = 100.3);
         assertEquals(List.of("reward 0.2 100.3 x"), reported);
     }
 
     @Test
     void aRewardWithoutCoinsIsNotReported() {
-        reward(coins(true), 50, 50);
-        reward(coins(true), 50, 40);
+        coins(true).measure(player, "reward", "x", () -> { });
+        coins(true).measure(player, "reward", "x", () -> balance -= 10);
         assertTrue(reported.isEmpty());
     }
 
     @Test
-    void withoutEconGuardTheBalanceIsNeverRead() {
-        RewardCoins coins = new RewardCoins(() -> false, p -> {
+    void aRewardThatFailsHalfwayStillReportsWhatItPaid() {
+        balance = 0;
+        assertThrows(IllegalStateException.class, () -> coins(true).measure(player, "reward", null, () -> {
+            balance = 5;
+            throw new IllegalStateException("command failed");
+        }));
+        assertEquals(List.of("reward 5.0 5.0 null"), reported);
+    }
+
+    @Test
+    void withoutEconGuardTheRewardRunsAndTheBalanceIsNeverRead() {
+        List<String> ran = new ArrayList<>();
+        new RewardCoins(() -> false, p -> {
             throw new AssertionError("read the balance");
-        }, (p, action, amount, after, item, note) -> reported.add(action));
-        coins.paid(player, coins.before(player), "reward", null, null);
-        assertFalse(coins.active());
+        }, (p, action, amount, after, item) -> reported.add(action), Logger.getAnonymousLogger()).measure(player, "reward", null, () -> ran.add("x"));
+        assertEquals(List.of("x"), ran);
         assertTrue(reported.isEmpty());
     }
 
     @Test
-    void withoutAnEconomyNothingIsReported() {
-        reward(coins(true), Double.NaN, 100);
-        reward(coins(true), 100, Double.NaN);
-        assertTrue(reported.isEmpty());
-    }
-
-    @Test
-    void anEconomyThatFailsDoesNotReachTheReward() {
-        RewardCoins coins = new RewardCoins(() -> true, p -> {
+    void aMissingOrFailingEconomyDoesNotReachTheReward() {
+        List<String> ran = new ArrayList<>();
+        balance = Double.NaN;
+        coins(true).measure(player, "reward", null, () -> ran.add("missing"));
+        new RewardCoins(() -> true, p -> {
             throw new IllegalStateException("economy down");
-        }, (p, action, amount, after, item, note) -> reported.add(action));
-        coins.paid(player, coins.before(player), "reward", null, null);
-        coins.paid(player, 10, "reward", null, null);
+        }, (p, action, amount, after, item) -> reported.add(action), Logger.getAnonymousLogger())
+                .measure(player, "reward", null, () -> ran.add("failing"));
+        assertEquals(List.of("missing", "failing"), ran);
+        assertTrue(reported.isEmpty());
+    }
+
+    @Test
+    void aPlayerTheRewardKickedIsNotReported() {
+        coins(true).measure(player, "reward", null, () -> {
+            balance = 900;
+            online = false;
+        });
         assertTrue(reported.isEmpty());
     }
 }
