@@ -15,6 +15,7 @@ import org.bukkit.entity.Player;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 
 public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
 
@@ -31,8 +32,10 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
         String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
             case "reload" -> {
-                plugin.reload();
-                say(sender, plugin.message("admin.reloaded", "listener", plugin.listenerSummary()));
+                Optional<String> broken = plugin.reload();
+                say(sender, broken.isPresent()
+                        ? plugin.message("admin.reload-failed", "error", broken.get())
+                        : plugin.message("admin.reloaded", "listener", plugin.listenerSummary()));
             }
             case "status" -> {
                 say(sender, plugin.message("admin.status.header", "version", plugin.getPluginMeta().getVersion()));

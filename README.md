@@ -73,16 +73,43 @@ The vote port is reachable by anyone who can reach your server, so:
   others, and you can replace it without touching them. Keep `config.yml` and `rsa/private.key` out
   of anything you share (the key is created readable by the server's user only).
 - **Slow or idle connections cannot block votes.** Each connection has `listener.connection-timeout-ms`
-  (5000) in total to send its vote, one address may hold `listener.max-connections-per-ip` (6) at once,
-  and once `listener.max-connections` (16) are busy new ones are closed instead of queued. Vote sites
-  send the whole vote at once, so the defaults do not affect them. Set `max-connections-per-ip` to 0
-  if the server is behind a tunnel or TCP proxy (playit.gg, ngrok, Docker NAT), since every
-  connection then comes from one address.
+  (5000) in total to send its vote, one address may hold `listener.max-connections-per-ip` at once,
+  and once `listener.max-connections` are busy new ones are closed instead of queued. Vote sites
+  send the whole vote at once, so the defaults do not affect them. New installs start at 64
+  connections and 4 per address; a `config.yml` from an older version keeps its 16 and 6, and 64 and 4
+  are worth copying over, since with 16 and 6 three addresses can hold every slot.
+- **Floods are limited.** One address may open `listener.max-connections-per-ip-per-minute` (60)
+  connections a minute; more are closed before any work is done for them. v1 votes have to be
+  decrypted before the plugin can tell a real one from junk, so `listener.max-v1-decrypts-per-second`
+  (50) caps that for everyone together. Past the cap a v1 vote waits its turn, and is only lost if
+  the flood lasts longer than its connection timeout; the log says so. An address is one IPv4
+  address or one IPv6 /64.
+- **Behind a tunnel or TCP proxy** (playit.gg, ngrok, Docker NAT) every connection comes from one
+  address: set `max-connections-per-ip` and `max-connections-per-ip-per-minute` to 0.
+- **If you know where your vote sites send from,** list those addresses or ranges in
+  `listener.allowed-addresses` and nothing else can connect.
 - **Replayed votes are ignored.** A vote with the same site, player and timestamp as one received
   within the window, `listener.replay-window-minutes` (2880, i.e. 48 hours), is dropped, so a
   captured v1 packet cannot be sent again for a second reward, and a site resending a vote does not
-  pay twice. Votes with no timestamp (blank or 0) are never treated as repeats. v2 votes are also
-  bound to a one-time challenge per connection.
+  pay twice. A v1 vote whose own timestamp is older than the window is refused, and what was received
+  is remembered across restarts (`replay-guard.txt`), so waiting or restarting does not make an old
+  packet work again. A v1 vote with no readable timestamp counts once per site and player per
+  `listener.replay-no-timestamp-cooldown-minutes` (60 on new installs; a `config.yml` without the
+  line keeps counting every such vote). v2 votes are bound to a one-time challenge per connection.
+- **Turn off what you do not use.** If every site of yours supports v2 tokens, set
+  `listener.v1-enabled: false`: anyone who has your v1 public key can send votes. With a token per
+  site, `listener.require-site-token: true` also switches off the shared `default` token.
+
+## Your files are not overwritten
+
+- A syntax error in `config.yml` (a tab, a bad indent) never costs you the file. `/royalvotes reload`
+  reports the line and keeps running on the settings it had; at startup the plugin stops with a
+  message instead of starting on empty settings. Fix the line, then reload (or restart, if the
+  plugin had stopped at startup).
+- `data.yml` is written through a temp file, and the file each save replaces is kept as
+  `data.yml.bak`. If `data.yml` cannot be read at startup it is kept as `data.yml.broken-<time>` and
+  the backup is loaded; if there is no usable backup the plugin disables itself and leaves the file
+  alone. A save that fails (disk full) is retried every few seconds and at shutdown.
 
 ## Commands
 

@@ -24,14 +24,19 @@ public final class JoinListener implements Listener {
         // Delayed so plugins that load player data on join (EcoBattlepass among them) have it ready
         // before the replayed VotifierEvent asks them to add progress to it.
         long delay = Math.max(1, plugin.getConfig().getLong("offline.join-delay-ticks", 60));
+        plugin.votes().joinDelayStarted(uuid);
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            plugin.votes().joinDelayOver(uuid);
             Player player = Bukkit.getPlayer(uuid);
             if (player == null) {
                 return;
             }
+            // Checked before the queue is emptied: its votes are paid a tick or more later, and until
+            // then the stats still say the player has not voted today.
+            boolean aboutToBePaid = plugin.votes().queuedToday(player.getName());
             plugin.votes().deliverQueued(player);
 
-            if (plugin.getConfig().getBoolean("reminder.enabled", true)
+            if (plugin.getConfig().getBoolean("reminder.enabled", true) && !aboutToBePaid
                     && !plugin.votes().votedToday(plugin.store().peek(uuid))) {
                 for (String line : plugin.getConfig().getStringList("reminder.messages")) {
                     player.sendMessage(Text.chat(line));

@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.util.Base64;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -59,19 +60,40 @@ public final class VoteProtocol {
      */
     public static Vote read(InputStream in, OutputStream out, String challenge, PrivateKey rsaKey,
                             Function<String, String> tokenLookup) throws IOException, VoteException {
+        return receive(in, out, challenge, rsaKey, tokenLookup, () -> true).vote();
+    }
+
+    /**
+     * A vote and the protocol it arrived on.
+     *
+     * @param v1 true for the RSA protocol, whose packets can be captured and sent again as they are
+     */
+    public record Incoming(Vote vote, boolean v1) {
+    }
+
+    /**
+     * As {@link #read}, also saying which protocol the vote used.
+     *
+     * @param v1Budget asked once per v1 packet, after it has been read and before the RSA decrypt, which
+     *                 is the one costly step an unauthenticated client can cause; it may block until
+     *                 there is room, and false refuses the vote
+     */
+    public static Incoming receive(InputStream in, OutputStream out, String challenge, PrivateKey rsaKey,
+                                   Function<String, String> tokenLookup, BooleanSupplier v1Budget)
+            throws IOException, VoteException {
         byte[] head = in.readNBytes(2);
         if (head.length < 2) {
             throw new VoteException("connection closed before a vote was sent");
         }
         int magic = ((head[0] & 0xFF) << 8) | (head[1] & 0xFF);
         if (magic != V2_MAGIC) {
-            return readV1(head, in, rsaKey);
+            return new Incoming(readV1(head, in, rsaKey, v1Budget), true);
         }
         try {
             Vote vote = readV2(in, challenge, tokenLookup);
             out.write("{\"status\":\"ok\"}\r\n".getBytes(StandardCharsets.UTF_8));
             out.flush();
-            return vote;
+            return new Incoming(vote, false);
         } catch (VoteException bad) {
             // v2 clients wait for a reply, and vote sites surface this text in their test tools.
             JsonObject error = new JsonObject();
@@ -84,7 +106,7 @@ public final class VoteProtocol {
         }
     }
 
-    private static Vote readV1(byte[] head, InputStream in, PrivateKey rsaKey)
+    private static Vote readV1(byte[] head, InputStream in, PrivateKey rsaKey, BooleanSupplier budget)
             throws IOException, VoteException {
         if (rsaKey == null) {
             throw new VoteException("v1 (RSA) vote refused: listener.v1-enabled is false");
@@ -94,6 +116,10 @@ public final class VoteProtocol {
         int read = in.readNBytes(block, head.length, V1_BLOCK - head.length);
         if (read != V1_BLOCK - head.length) {
             throw new VoteException("v1 vote was " + (read + head.length) + " bytes, expected " + V1_BLOCK);
+        }
+        if (!budget.getAsBoolean()) {
+            throw new VoteException("v1 vote refused: more v1 votes are arriving than"
+                    + " listener.max-v1-decrypts-per-second allows");
         }
         String text;
         try {
