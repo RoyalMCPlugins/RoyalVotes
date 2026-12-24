@@ -2,6 +2,7 @@ package com.mystipixel.royalvotes;
 
 import com.mystipixel.royalvotes.command.RoyalVotesCommand;
 import com.mystipixel.royalvotes.command.VoteCommand;
+import com.mystipixel.royalvotes.config.ConfigFiles;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.LibreforgeHook;
 import com.mystipixel.royalvotes.hook.StaleVoteForwarder;
@@ -70,6 +71,14 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             getLogger().severe("Another Votifier plugin is installed. RoyalVotes replaces it: remove"
                     + " NuVotifier/Votifier (its rsa folder can be copied into plugins/RoyalVotes) and"
                     + " restart. Disabling.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+        Optional<String> broken = configProblem();
+        if (broken.isPresent()) {
+            // Bukkit would hand us an empty config here: every reward gone, and a token written over the file.
+            getLogger().severe("config.yml has a syntax error (" + broken.get() + "). RoyalVotes is not"
+                    + " starting, and the file has been left exactly as it is. Fix that line and restart.");
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -236,10 +245,28 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 + " a reload; EcoBattlepass vote tasks will not count until the server is restarted.", failed);
     }
 
-    public void reload() {
+    /**
+     * Reload config.yml and restart the listener.
+     *
+     * @return what is wrong with config.yml when it cannot be parsed; nothing is reloaded, saved or
+     *         restarted then, so the running settings and the file both stay as they are
+     */
+    public Optional<String> reload() {
+        Optional<String> broken = configProblem();
+        if (broken.isPresent()) {
+            getLogger().severe("config.yml has a syntax error (" + broken.get() + "). Nothing was"
+                    + " reloaded and the file was left as it is.");
+            return broken;
+        }
         reloadConfig();
         votes.reload(getConfig());
         startListener();
+        return Optional.empty();
+    }
+
+    private Optional<String> configProblem() {
+        File file = new File(getDataFolder(), "config.yml");
+        return file.isFile() ? ConfigFiles.problem(file) : Optional.empty();
     }
 
     private void startListener() {
@@ -307,12 +334,21 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 }
             }
         }
-        if (!tokens.containsKey("default")) {
+        if (listener.getBoolean("require-site-token", false)) {
+            tokens.remove("default");
+        } else if (!tokens.containsKey("default")) {
             String generated = new BigInteger(130, new SecureRandom()).toString(32);
-            getConfig().set("listener.tokens.default", generated);
-            saveConfig();
             tokens.put("default", generated);
-            getLogger().info("Generated a v2 token; it is in config.yml under listener.tokens.default.");
+            // Only ever write config.yml when what is in memory really is the file. Saving a config
+            // that failed to parse would replace the owner's file with little more than this token.
+            if (configProblem().isEmpty()) {
+                getConfig().set("listener.tokens.default", generated);
+                saveConfig();
+                getLogger().info("Generated a v2 token; it is in config.yml under listener.tokens.default.");
+            } else {
+                getLogger().warning("config.yml cannot be read, so the generated v2 token was not saved"
+                        + " and only lasts until the next restart.");
+            }
         }
         return Map.copyOf(tokens);
     }

@@ -52,6 +52,11 @@ listener:
   #   PlanetMinecraft.com: "some-other-token"
   tokens:
     default: ""
+  # true accepts v2 votes only from sites that have their own token above; the
+  # shared "default" token is then ignored and no longer generated. Without this,
+  # a site holding the default token can send votes under any other site's name
+  # that has no token of its own.
+  require-site-token: false
 
 # Votes for players who are offline wait here and are paid out when they join.
 # The standard vote event is fired then too, so plugins that only count votes for
@@ -180,6 +185,7 @@ messages:
   admin:
     usage: "&cUsage: /%label% <reload|status|fakevote|stats|party>"
     reloaded: "&aReloaded. &7Listener: %listener%"
+    reload-failed: "&cconfig.yml has a syntax error, so nothing was reloaded and the file was left as it is: &f%error%"
     status:
       header: "&6RoyalVotes &7%version%"
       listener: "&7Listener: &f%listener%"
