@@ -50,6 +50,8 @@ public final class VoteService {
     private ZoneId zone = ZoneId.systemDefault();
     private int maxQueued;
     private final Set<QueuedBatch> inFlight = ConcurrentHashMap.newKeySet();
+    // joined, but offline.join-delay-ticks have not passed yet
+    private final Set<UUID> joining = new HashSet<>();
     private long expireMillis;
     private Reward voteReward = Reward.NONE;
     private final Map<String, Reward> serviceRewards = new LinkedHashMap<>();
@@ -159,11 +161,19 @@ public final class VoteService {
         PendingVote pending = new PendingVote(service, username,
                 vote.getAddress() == null ? "" : vote.getAddress(), System.currentTimeMillis());
         Player player = Bukkit.getPlayerExact(username);
-        if (player != null) {
+        // A player still inside the join delay is treated as offline: the plugins the delay waits for
+        // may not have their data loaded yet. The join task pays the vote with the rest of the queue.
+        boolean joiningNow = player != null && joining.contains(player.getUniqueId());
+        if (player != null && !joiningNow) {
             deliver(player, pending);
             return Received.DELIVERED;
         }
         if (!store.enqueue(pending, maxQueued)) {
+            if (joiningNow) {
+                // they are online, so paying a moment early beats dropping the vote
+                deliver(player, pending);
+                return Received.DELIVERED;
+            }
             plugin.getLogger().warning(username + " already has " + maxQueued + " votes queued;"
                     + " dropped one from " + service + ".");
             return Received.QUEUE_FULL;
@@ -171,6 +181,26 @@ public final class VoteService {
         // written now rather than on the save timer, so a crash does not lose a vote that was just queued
         store.saveIfDirty(true);
         return Received.QUEUED;
+    }
+
+    /** From join until {@link #joinDelayOver}: votes that arrive in between wait for the join task. */
+    public void joinDelayStarted(UUID uuid) {
+        joining.add(uuid);
+    }
+
+    public void joinDelayOver(UUID uuid) {
+        joining.remove(uuid);
+    }
+
+    /** Whether a vote received today is waiting in the player's queue, i.e. is about to be paid. */
+    public boolean queuedToday(String username) {
+        long today = today();
+        for (PendingVote vote : store.queued(username)) {
+            if (Instant.ofEpochMilli(vote.receivedAt()).atZone(zone).toLocalDate().toEpochDay() == today) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -295,13 +325,21 @@ public final class VoteService {
             }
         }
         // Once per day, not once per site: five sites on day 7 must not pay the day-7 reward five times.
+        boolean thresholdPaid = false;
         if (streaksEnabled && newStreakDay) {
             for (Reward reward : streakRewards.matching(stats.streak())) {
                 reward.give(player, values);
+                thresholdPaid = true;
             }
         }
         for (Reward reward : milestoneRewards.matching(stats.total())) {
             reward.give(player, values);
+            thresholdPaid = true;
+        }
+        if (thresholdPaid) {
+            // Saved now, not on the timer: after a crash in those few seconds the total or streak would
+            // be one short again and the next vote would pay the same milestone a second time.
+            store.saveIfDirty(true);
         }
 
         // Last, so a listener that throws cannot cost the player the rewards above.
