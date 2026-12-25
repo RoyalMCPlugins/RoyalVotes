@@ -6,11 +6,13 @@ import com.mystipixel.royalvotes.data.Prize;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.RewardCoins;
 import com.mystipixel.royalvotes.reward.Reward;
+import com.mystipixel.royalvotes.util.ConsoleCommands;
 import com.mystipixel.royalvotes.util.Text;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +27,8 @@ import java.util.concurrent.Executor;
 public final class VoteParty {
 
     private static final int NOT_COUNTING = -1;
+    // anybody with the public key can send votes with made-up names
+    private static final int MAX_VOTERS = 1000;
 
     private final RoyalVotesPlugin plugin;
     private final VoteStore store;
@@ -66,11 +70,11 @@ public final class VoteParty {
         globalCommands = List.copyOf(config.getStringList("party.global-commands"));
         broadcast = config.getString("party.broadcast", "");
         minOnline = Math.max(0, config.getInt("party.min-online", 0));
-        waitingMessage = config.getString("party.waiting-message", "");
+        waitingMessage = config.getString("party.waiting-message");
         countdownSeconds = Math.max(0, config.getInt("party.countdown-seconds", 0));
         countdownAt.clear();
         countdownAt.addAll(config.getIntegerList("party.countdown-announce"));
-        countdownMessage = config.getString("party.countdown-message", "");
+        countdownMessage = config.getString("party.countdown-message");
         rewardOfflineVoters = config.getBoolean("party.reward-offline-voters", false);
         saidWaiting = false;
         countdown = Math.min(countdown, countdownSeconds);
@@ -82,7 +86,7 @@ public final class VoteParty {
             return;
         }
         if (rewardOfflineVoters) {
-            store.addPartyVoter(voter);
+            store.addPartyVoter(voter, Math.max(MAX_VOTERS, 2 * required));
         }
         int count = store.partyCount() + 1;
         if (count >= required && !store.partyPending()) {
@@ -135,7 +139,7 @@ public final class VoteParty {
     }
 
     private void advance(Executor payouts) {
-        int online = Bukkit.getOnlinePlayers().size();
+        int online = (int) Bukkit.getOnlinePlayers().stream().filter(plugin.votes()::isReady).count();
         if (online < Math.max(minOnline, leftOver ? 1 : 0)) {
             if (!saidWaiting && !waitingMessage.isEmpty() && online > 0) {
                 Bukkit.broadcast(Text.chat(waitingMessage
@@ -168,7 +172,7 @@ public final class VoteParty {
         countdown = NOT_COUNTING;
         leftOver = false;
         List<Player> players = List.copyOf(Bukkit.getOnlinePlayers());
-        queueForOffline(store.startPendingParty(), players);
+        queueForAbsent(store.startPendingParty(), players);
         if (store.partyCount() >= required) {
             // filled again while this one was waiting
             fill(store.partyCount() - required);
@@ -180,27 +184,35 @@ public final class VoteParty {
             Bukkit.broadcast(Text.chat(broadcast));
         }
         Bukkit.getPluginManager().callEvent(new VotePartyEvent(players));
-        for (String command : globalCommands) {
-            if (!command.isBlank()) {
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
-                        command.startsWith("/") ? command.substring(1) : command);
-            }
-        }
+        globalCommands.forEach(ConsoleCommands::run);
         for (Player online : players) {
-            reward(online);
+            if (plugin.votes().isReady(online)) {
+                reward(online);
+            }
         }
     }
 
-    private void queueForOffline(List<String> voters, List<Player> online) {
-        if (!rewardOfflineVoters || playerReward.isEmpty()) {
+    // offline voters, and players who joined a moment ago, whose data other plugins may still be loading
+    private void queueForAbsent(List<String> voters, List<Player> online) {
+        if (playerReward.isEmpty()) {
             return;
         }
         long now = System.currentTimeMillis();
-        for (String voter : voters) {
-            if (online.stream().noneMatch(player -> plugin.votes().isNameOf(voter, player.getName()))) {
-                store.addPrize(new Prize(Prize.Kind.PARTY, null, voter, 0, 0, "", now));
+        List<Prize> prizes = new ArrayList<>();
+        for (Player player : online) {
+            if (!plugin.votes().isReady(player)) {
+                prizes.add(new Prize(Prize.Kind.PARTY, player.getUniqueId(), player.getName(), 0, 0, "", now));
             }
         }
+        if (!rewardOfflineVoters) {
+            voters = List.of();
+        }
+        for (String voter : voters) {
+            if (online.stream().noneMatch(player -> plugin.votes().isNameOf(voter, player.getName()))) {
+                prizes.add(new Prize(Prize.Kind.PARTY, null, voter, 0, 0, "", now));
+            }
+        }
+        store.addPrizes(prizes);
     }
 
     /** The party reward, for a player at the party or one who voted for it and joined later. */

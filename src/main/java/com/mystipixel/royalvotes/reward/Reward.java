@@ -1,5 +1,6 @@
 package com.mystipixel.royalvotes.reward;
 
+import com.mystipixel.royalvotes.util.ConsoleCommands;
 import com.mystipixel.royalvotes.util.Papi;
 import com.mystipixel.royalvotes.util.Text;
 import org.bukkit.Bukkit;
@@ -32,13 +33,7 @@ public record Reward(List<String> commands, List<String> messages, String broadc
     /** @param values placeholder name (without the %) → replacement */
     public void give(Player player, Map<String, String> values) {
         for (String command : commands) {
-            String line = fill(player, command, values);
-            if (line.startsWith("/")) {
-                line = line.substring(1);
-            }
-            if (!line.isBlank()) {
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), line);
-            }
+            ConsoleCommands.run(fill(player, command, values));
         }
         for (String message : messages) {
             player.sendMessage(Text.chat(fill(player, message, values)));

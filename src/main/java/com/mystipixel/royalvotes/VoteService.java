@@ -20,6 +20,7 @@ import com.mystipixel.royalvotes.util.Text;
 import com.vexsoftware.votifier.model.Vote;
 import com.vexsoftware.votifier.model.VotifierEvent;
 import org.bukkit.Bukkit;
+import org.bukkit.OfflinePlayer;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
@@ -224,8 +225,12 @@ public final class VoteService {
 
     // whether somebody of exactly this name has been on this server
     private boolean isKnown(String username) {
-        return Bukkit.getPlayerExact(username) != null || store.findByName(username) != null
-                || Bukkit.getOfflinePlayerIfCached(username) != null;
+        if (Bukkit.getPlayerExact(username) != null || store.findByName(username) != null) {
+            return true;
+        }
+        // the cache also has names that were only looked up, for a whitelist for example
+        OfflinePlayer cached = Bukkit.getOfflinePlayerIfCached(username);
+        return cached != null && cached.hasPlayedBefore();
     }
 
     /** Whether a name from a vote is this player's: their own, or the one a Bedrock player types on vote sites. */
@@ -254,6 +259,11 @@ public final class VoteService {
                 .sorted(Comparator.comparingLong(PendingVote::receivedAt)).toList();
     }
 
+    /** How many votes are waiting for a player. Any thread. */
+    public int queuedCount(String player) {
+        return queueNames(player).stream().mapToInt(store::pendingCount).sum();
+    }
+
     /** Drop the votes waiting for a player. Returns how many there were. */
     public int clearQueued(String player) {
         int cleared = queueNames(player).stream().mapToInt(name -> store.drain(name).size()).sum();
@@ -268,6 +278,11 @@ public final class VoteService {
 
     public void joinDelayOver(UUID uuid) {
         joining.computeIfPresent(uuid, (id, tasks) -> tasks <= 1 ? null : tasks - 1);
+    }
+
+    /** Whether the join delay of an online player is over, so that they can be given something. */
+    public boolean isReady(Player player) {
+        return !joining.containsKey(player.getUniqueId());
     }
 
     /** Whether a vote received today is waiting in the player's queue, i.e. is about to be paid. */
@@ -327,7 +342,7 @@ public final class VoteService {
 
     private void requeue(QueuedBatch batch) {
         store.requeue(batch.votes());
-        batch.prizes().forEach(store::addPrize);
+        store.addPrizes(batch.prizes());
     }
 
     private void payBatch(UUID uuid, QueuedBatch batch) {
@@ -371,7 +386,8 @@ public final class VoteService {
             return;
         }
         String message = plugin.message("party-missed");
-        if (!message.isEmpty()) {
+        // by UUID: they were at the party, but still joining
+        if (prize.uuid() == null && !message.isEmpty()) {
             player.sendMessage(Text.chat(message));
         }
         party.reward(player);
@@ -499,7 +515,7 @@ public final class VoteService {
             // on the next tick, because this may run in the middle of paying a vote
             nextTick(() -> {
                 for (Player player : List.copyOf(Bukkit.getOnlinePlayers())) {
-                    if (!joining.containsKey(player.getUniqueId())) {
+                    if (isReady(player)) {
                         deliverQueued(player);
                     }
                 }

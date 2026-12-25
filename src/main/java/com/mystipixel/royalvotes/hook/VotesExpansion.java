@@ -105,7 +105,7 @@ public final class VotesExpansion extends PlaceholderExpansion {
             case "best_streak" -> String.valueOf(stats == null ? 0 : stats.bestStreak());
             case "voted_today" -> String.valueOf(plugin.votes().votedToday(stats));
             case "pending" -> player.getName() == null ? "0"
-                    : String.valueOf(plugin.votes().queued(player.getName()).size());
+                    : String.valueOf(plugin.votes().queuedCount(player.getName()));
             default -> null;
         };
     }

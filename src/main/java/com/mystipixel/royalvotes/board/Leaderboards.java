@@ -109,12 +109,14 @@ public final class Leaderboards {
                 winners.add(place + ". " + winner.name() + " (" + winner.votes(period, key) + ")");
             }
         }
+        for (String line : board.broadcast()) {
+            Bukkit.broadcast(Text.chat(fill(line, period, key, label, standing)));
+        }
+        // a clock that jumps ahead and is set back opens this period again, and must not pay it again
+        standing.forEach(entry -> entry.votes(period, key, 0));
         if (!winners.isEmpty()) {
             plugin.getLogger().info("Top voters of " + period.id() + " " + label + ": "
                     + String.join(", ", winners) + ". Rewards are given when they are online.");
-        }
-        for (String line : board.broadcast()) {
-            Bukkit.broadcast(Text.chat(fill(line, period, key, label, standing)));
         }
         return !winners.isEmpty();
     }

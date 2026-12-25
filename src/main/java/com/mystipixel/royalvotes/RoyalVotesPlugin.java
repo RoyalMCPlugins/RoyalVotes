@@ -181,6 +181,9 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             server.stop();
             server = null;
         }
+        if (menu != null) {
+            menu.closeAll();
+        }
         if (expansion != null) {
             expansion.unregister();
             expansion = null;

@@ -450,7 +450,11 @@ public final class VoteStore {
     }
 
     public void addPrize(Prize prize) {
-        prizes.add(prize);
+        addPrizes(List.of(prize));
+    }
+
+    public void addPrizes(List<Prize> added) {
+        prizes.addAll(added);
         markDirty();
     }
 
@@ -511,9 +515,12 @@ public final class VoteStore {
         return partyPending;
     }
 
-    public void addPartyVoter(String username) {
-        partyVoters.put(key(username), username);
-        markDirty();
+    /** @param max how many names to remember; more are left out */
+    public void addPartyVoter(String username, int max) {
+        if (partyVoters.size() < max) {
+            partyVoters.put(key(username), username);
+            markDirty();
+        }
     }
 
     /** The counter is full: from here on votes, and the players casting them, count towards the party after. */

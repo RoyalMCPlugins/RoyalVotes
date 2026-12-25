@@ -94,7 +94,6 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
             }
             case "party" -> {
                 if (args.length >= 2 && args[1].equalsIgnoreCase("start")) {
-                    plugin.store().partyCount(0);
                     plugin.votes().startPartyFromCommand();
                     say(sender, plugin.message("admin.party.started"));
                 } else if (args.length >= 3 && args[1].equalsIgnoreCase("set")) {
@@ -180,16 +179,13 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
 
     // somebody who has never voted can still be given votes, as long as the server has seen them
     private PlayerStats statsToEdit(String name) {
-        PlayerStats known = plugin.store().findByName(name);
-        if (known != null) {
-            return known;
-        }
+        // who has the name now goes first: the totals of somebody who gave it up may still be listed under it
         OfflinePlayer player = Bukkit.getPlayerExact(name);
         if (player == null) {
             player = Bukkit.getOfflinePlayerIfCached(name);
         }
-        return player == null || player.getName() == null ? null
-                : plugin.store().stats(player.getUniqueId(), player.getName());
+        return player == null || player.getName() == null || !player.isOnline() && !player.hasPlayedBefore()
+                ? plugin.store().findByName(name) : plugin.store().stats(player.getUniqueId(), player.getName());
     }
 
     private int read(PlayerStats stats, String field) {

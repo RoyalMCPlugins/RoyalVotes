@@ -260,9 +260,9 @@ class VoteStoreTest {
         Prize missed = new Prize(Prize.Kind.PARTY, null, ".Alex", 0, 0, "", 78L);
         store.addPrize(won);
         store.addPrize(missed);
-        store.addPartyVoter(".Alex");
+        store.addPartyVoter(".Alex", 10);
         store.partyPending(4);
-        store.addPartyVoter("Steve");
+        store.addPartyVoter("Steve", 10);
         store.close();
 
         VoteStore loaded = open();

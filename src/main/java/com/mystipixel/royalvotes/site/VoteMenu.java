@@ -36,9 +36,11 @@ public final class VoteMenu implements Listener {
             if (section == null) {
                 return new Look(fallback, "&e%name%", List.of());
             }
-            Material material = Material.matchMaterial(section.getString("icon", fallback.name()));
+            // no fallbacks in these calls: they would win over the texts that ship with the plugin
+            String icon = section.getString("icon");
+            Material material = icon == null ? null : Material.matchMaterial(icon);
             return new Look(material == null || !material.isItem() || material.isAir() ? fallback : material,
-                    section.getString("name", "&e%name%"), List.copyOf(section.getStringList("lore")));
+                    section.getString("name"), List.copyOf(section.getStringList("lore")));
         }
     }
 
@@ -51,8 +53,6 @@ public final class VoteMenu implements Listener {
             return inventory;
         }
     }
-
-    private static final int MAX_SLOTS = 54;
 
     private final RoyalVotesPlugin plugin;
     private final ClickGuard clicks = new ClickGuard();
@@ -73,14 +73,19 @@ public final class VoteMenu implements Listener {
     public void reload(FileConfiguration config) {
         ConfigurationSection menu = config.getConfigurationSection("links.menu");
         enabled = menu != null && menu.getBoolean("enabled", false);
-        title = menu == null ? "" : menu.getString("title", "");
-        slots = 9 * Math.min(Math.max(menu == null ? 3 : menu.getInt("rows", 3), 1), 6);
+        title = config.getString("links.menu.title");
+        slots = 9 * Math.min(Math.max(config.getInt("links.menu.rows"), 1), 6);
         ready = Look.load(menu, "ready", Material.LIME_DYE);
         waiting = Look.load(menu, "waiting", Material.GRAY_DYE);
         untracked = Look.load(menu, "no-timer", Material.PAPER);
         info = Look.load(menu, "info", Material.BOOK);
-        infoSlot = menu == null ? -1 : menu.getInt("info.slot", -1);
+        infoSlot = config.getInt("links.menu.info.slot");
         // an open menu still shows the old sites
+        closeAll();
+    }
+
+    /** Also on disable: without the listener the items in an open menu could be taken. */
+    public void closeAll() {
         for (Player player : List.copyOf(Bukkit.getOnlinePlayers())) {
             if (viewOf(player) != null) {
                 player.closeInventory();
@@ -113,18 +118,24 @@ public final class VoteMenu implements Listener {
             if (view.sites.containsValue(site)) {
                 continue;
             }
-            int tried = 0;
-            while (tried <= MAX_SLOTS && (view.sites.containsKey(next) || next == infoSlot || atEdge(next, sites.size()))) {
-                next = (next + 1) % slots;
-                tried++;
-            }
-            if (tried > MAX_SLOTS) {
+            int free = freeSlot(view, next, sites.size(), false);
+            next = free >= 0 ? free : freeSlot(view, 0, sites.size(), true);
+            if (next < 0) {
                 plugin.getLogger().warning("links.menu has no room for the vote site '" + site.name()
                         + "'; raise links.menu.rows.");
                 return;
             }
             view.sites.put(next, site);
         }
+    }
+
+    private int freeSlot(View view, int from, int count, boolean edges) {
+        for (int slot = from; slot < slots; slot++) {
+            if (!view.sites.containsKey(slot) && slot != infoSlot && (edges || !atEdge(slot, count))) {
+                return slot;
+            }
+        }
+        return -1;
     }
 
     // leave a border as long as everything fits inside it
