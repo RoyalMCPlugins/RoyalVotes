@@ -1,5 +1,8 @@
 package com.mystipixel.royalvotes;
 
+import com.mystipixel.royalcommon.config.MissingKeys;
+import com.mystipixel.royalcommon.config.ConfigFile;
+import com.mystipixel.royalcommon.config.BadYamlException;
 import com.mystipixel.royalcommon.util.Startup;
 import com.mystipixel.royalvotes.command.RoyalVotesCommand;
 import com.mystipixel.royalvotes.command.VoteCommand;
@@ -111,6 +114,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
+        addNewSettings();
 
         String storage = getConfig().getString("storage.type", "FILE").trim();
         boolean shared = !storage.equalsIgnoreCase("file");
@@ -520,6 +524,27 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             }
         }
         return Map.copyOf(tokens);
+    }
+
+    // Rewards are the server's own, also when it removed them all. The other settings left out do nothing in a file without them, and
+    // writing the shipped value would switch them on for a server that has been running without.
+    private void addNewSettings() {
+        ConfigFile file = ConfigFile.of(this, "config.yml").build();
+        try {
+            file.load();
+        } catch (BadYamlException broken) {
+            return;     // configProblem() has checked it already
+        }
+        boolean changed = MissingKeys.in(file)
+                .keepAsIs("listener.tokens")
+                .leaveOut("rewards", "streaks.rewards", "milestones", "leaderboards.week.rewards",
+                        "leaderboards.month.rewards", "party.player-reward",
+                        "listener.replay-no-timestamp-cooldown-minutes",
+                        "listener.max-connections-per-ip-per-minute", "party.announce-message", "party.broadcast")
+                .applyAndLog();
+        if (changed) {
+            reloadConfig();
+        }
     }
 
     // only that one line: saveConfig() rewrites the whole file, and the owner's layout with it

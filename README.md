@@ -200,6 +200,11 @@ the meantime. The servers' clocks should be right, as they decide which day a vo
 
 ## Your files are not overwritten
 
+- New settings are added to `config.yml` at startup after an update, with their comments. Your own lines are not
+  changed, no rewards are added, and the file from before is kept as
+  `config.yml.bak-<date>`. Settings that would change how votes are handled are not added:
+  `listener.replay-no-timestamp-cooldown-minutes`, `listener.max-connections-per-ip-per-minute`,
+  `party.announce-message` and `party.broadcast`.
 - A syntax error in `config.yml` (a tab, a bad indent) never costs you the file. `/royalvotes reload`
   reports the line and keeps running on the settings it had; at startup the plugin stops with a
   message instead of starting on empty settings. Fix the line, then reload (or restart, if the
