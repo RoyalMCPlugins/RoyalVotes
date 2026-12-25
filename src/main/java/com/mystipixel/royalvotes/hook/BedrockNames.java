@@ -3,6 +3,9 @@ package com.mystipixel.royalvotes.hook;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
@@ -81,6 +84,19 @@ public record BedrockNames(String prefix) {
     public boolean isFor(String queuedName, String player, Predicate<String> known) {
         return !prefix.isEmpty() && hasPrefix(player) && !hasPrefix(queuedName)
                 && prefixed(queuedName).equalsIgnoreCase(player) && !known.test(queuedName);
+    }
+
+    /** Of these lowercase names, the ones {@link #isFor} has to look at for a player. */
+    public Collection<String> candidates(String player, Collection<String> waiting) {
+        if (!hasPrefix(player)) {
+            return List.of();
+        }
+        if (player.length() >= MAX_NAME) {
+            // Floodgate may have cut it, so what they typed is not certain
+            return waiting;
+        }
+        String typed = player.substring(prefix.length()).toLowerCase(Locale.ROOT);
+        return waiting.contains(typed) ? List.of(typed) : List.of();
     }
 
     private boolean hasPrefix(String name) {

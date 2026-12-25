@@ -8,6 +8,7 @@ import com.mystipixel.royalvotes.data.PaidVote;
 import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.Period;
 import com.mystipixel.royalvotes.data.PlayerStats;
+import com.mystipixel.royalvotes.data.StatsEdit;
 import com.mystipixel.royalvotes.data.Prize;
 import com.mystipixel.royalvotes.data.VoteRules;
 import com.mystipixel.royalvotes.data.VoteStore;
@@ -31,6 +32,7 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -191,7 +193,8 @@ public final class VoteService {
 
     private Received receive(Vote vote, Executor payouts) {
         String voted = vote.getUsername() == null ? "" : vote.getUsername().trim();
-        String username = bedrock.resolve(voted, this::isKnown);
+        // on a network the name stays as it was typed: only the database knows who has been on the other servers
+        String username = bedrock.resolve(voted, network == null ? this::isKnown : name -> true);
         if (!bedrock.valid(username)) {
             plugin.getLogger().warning("Ignored a vote from " + sanitiseService(vote.getServiceName())
                     + " for an impossible username (" + voted.length() + " characters).");
@@ -234,8 +237,18 @@ public final class VoteService {
         return Received.QUEUED;
     }
 
+    /** A player has joined. */
+    public void seen(String name) {
+        if (network != null) {
+            network.seen(name);
+        }
+    }
+
     // whether somebody of exactly this name has been on this server
     private boolean isKnown(String username) {
+        if (network != null && network.isTaken(username)) {
+            return true;
+        }
         if (Bukkit.getPlayerExact(username) != null || store.findByName(username) != null) {
             return true;
         }
@@ -254,9 +267,14 @@ public final class VoteService {
      * they typed on the vote site, unless it belongs to a Java player.
      */
     public List<String> queueNames(String player) {
+        return namesOf(player, network != null ? network.waitingNames() : store.queuedNames());
+    }
+
+    /** The player's own name, and those of the lowercase names in {@code waiting} that are also theirs. */
+    public List<String> namesOf(String player, Collection<String> waiting) {
         List<String> names = new ArrayList<>();
         names.add(player);
-        for (String queued : network != null ? network.waitingNames() : store.queuedNames()) {
+        for (String queued : bedrock.candidates(player, waiting)) {
             if (!queued.equalsIgnoreCase(player) && isNameOf(queued, player)) {
                 names.add(queued);
             }
@@ -430,10 +448,9 @@ public final class VoteService {
     /**
      * Change a player's numbers by hand.
      *
-     * @param edit may run on another thread, and more than once
      * @param done gets the numbers afterwards, or null when the database failed
      */
-    public void edit(UUID uuid, String name, Consumer<PlayerStats> edit, Consumer<PlayerStats> done) {
+    public void edit(UUID uuid, String name, StatsEdit edit, Consumer<PlayerStats> done) {
         if (network != null) {
             network.edit(uuid, name, edit, done);
             return;
@@ -441,7 +458,7 @@ public final class VoteService {
         // a week or month that has just ended must be closed before its votes are changed
         closeFinishedPeriods();
         PlayerStats stats = store.stats(uuid, name);
-        edit.accept(stats);
+        edit.apply(stats, store::period);
         store.markDirty();
         store.saveIfDirty(true);
         done.accept(stats);

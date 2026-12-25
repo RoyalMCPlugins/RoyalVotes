@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ToLongFunction;
 
 public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
 
@@ -177,17 +178,20 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
         }
         int number = amount;
         AtomicInteger before = new AtomicInteger();
-        plugin.votes().edit(player.getKey(), player.getValue(), stats -> {
-            before.set(read(stats, field));
+        AtomicInteger after = new AtomicInteger();
+        plugin.votes().edit(player.getKey(), player.getValue(), (stats, open) -> {
+            before.set(read(stats, field, open));
             long wanted = switch (action) {
                 case "add" -> (long) before.get() + number;
                 case "remove" -> (long) before.get() - number;
                 default -> number;
             };
-            write(stats, field, (int) Math.min(Math.max(wanted, 0), MAX_AMOUNT));
+            int value = (int) Math.min(Math.max(wanted, 0), MAX_AMOUNT);
+            write(stats, field, value, open);
+            after.set(read(stats, field, open));
         }, stats -> say(sender, stats == null ? plugin.message("admin.database-failed")
                 : plugin.message("admin.edit.done", "player", stats.name(), "what", field,
-                        "before", String.valueOf(before.get()), "after", String.valueOf(read(stats, field)))));
+                        "before", String.valueOf(before.get()), "after", String.valueOf(after.get()))));
     }
 
     // somebody who has never voted can still be given votes, as long as the server has seen them
@@ -204,17 +208,17 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
         return voted == null ? null : Map.entry(voted.uuid(), voted.name());
     }
 
-    private int read(PlayerStats stats, String field) {
+    private int read(PlayerStats stats, String field, ToLongFunction<Period> open) {
         return switch (field) {
             case "total" -> stats.total();
             case "streak" -> plugin.votes().liveStreak(stats);
             case "best-streak" -> stats.bestStreak();
-            case "week" -> stats.votes(Period.WEEK, plugin.store().period(Period.WEEK));
-            default -> stats.votes(Period.MONTH, plugin.store().period(Period.MONTH));
+            case "week" -> stats.votes(Period.WEEK, open.applyAsLong(Period.WEEK));
+            default -> stats.votes(Period.MONTH, open.applyAsLong(Period.MONTH));
         };
     }
 
-    private void write(PlayerStats stats, String field, int value) {
+    private void write(PlayerStats stats, String field, int value, ToLongFunction<Period> open) {
         switch (field) {
             case "total" -> stats.total(value);
             case "streak" -> {
@@ -223,8 +227,8 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                 stats.lastVoteDay(Math.max(stats.lastVoteDay(), plugin.votes().today() - 1));
             }
             case "best-streak" -> stats.bestStreak(value);
-            case "week" -> stats.votes(Period.WEEK, plugin.store().period(Period.WEEK), value);
-            default -> stats.votes(Period.MONTH, plugin.store().period(Period.MONTH), value);
+            case "week" -> stats.votes(Period.WEEK, open.applyAsLong(Period.WEEK), value);
+            default -> stats.votes(Period.MONTH, open.applyAsLong(Period.MONTH), value);
         }
     }
 

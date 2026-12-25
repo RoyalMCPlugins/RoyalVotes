@@ -84,7 +84,7 @@ class SqlStoreTest {
     void aVoteIsCountedOnceAndSeenByTheOtherServer() throws Exception {
         SqlStore.State before = second.poll(null, 0).state();
         assertNull(second.poll(before, 0));
-        assertTrue(first.submit(vote("Steve", "Site.com"), 20, NO_PARTY));
+        assertEquals(SqlStore.Stored.YES, first.submit(vote("Steve", "Site.com"), 20, NO_PARTY));
         assertEquals(1, second.poll(before, 0).votes().get("steve").votes());
 
         SqlStore.Claim claim = claim(second, STEVE, "Steve");
@@ -114,15 +114,53 @@ class SqlStoreTest {
     }
 
     @Test
+    void aVoteThatIsSentTwiceCountsOnce() throws Exception {
+        SqlStore.PartyRule rule = new SqlStore.PartyRule(true, 10, false, 10);
+        first.submit(vote("Steve", "A"), 20, rule);
+        assertEquals(1, claim(first, STEVE, "Steve").votes().size());
+        assertEquals(SqlStore.Stored.YES, first.submit(vote("Steve", "A"), 20, rule));
+        assertTrue(claim(first, STEVE, "Steve").isEmpty());
+        assertEquals(1, first.poll(null, 0).state().partyCount());
+    }
+
+    @Test
+    void aBedrockPlayerGetsVotesUnderThePlainNameUnlessAnotherPlayerHasIt() throws Exception {
+        first.submit(vote("Alex", "A"), 20, NO_PARTY);
+        second.seen("Alex");
+        second.seen("Alex");
+        SqlStore.Claim claim = first.claim(STEVE, ".Alex", Set.of(".alex", "alex"), counting(Set.of()));
+        assertTrue(claim.isEmpty());
+        assertEquals(Set.of("alex"), claim.taken());
+        assertEquals(1, claim(first, ALEX, "Alex").votes().size());
+
+        first.submit(vote("Bob", "A"), 20, NO_PARTY);
+        first.seen(".Bob");
+        assertEquals(1, first.claim(STEVE, ".Bob", Set.of(".bob", "bob"), counting(Set.of())).votes().size());
+    }
+
+    @Test
+    void aPartyRewardIsKeptForWhoCannotTakeItNow() throws Exception {
+        SqlStore.State before = first.poll(null, 0).state();
+        first.requestParty(0);
+        first.advanceParty(0, 0, 5);
+        long party = first.poll(before, 0).parties().get(0);
+        assertEquals(Set.of(STEVE), first.claimParty(party, Set.of(STEVE), Map.of(ALEX, "Alex")));
+        first.keepPartyPrizes(party, Map.of(STEVE, "Steve"));
+        assertEquals(1, claim(second, STEVE, "Steve").prizes().size());
+        assertEquals(1, claim(second, ALEX, "Alex").prizes().size());
+        assertTrue(claim(second, ALEX, "Alex").isEmpty());
+    }
+
+    @Test
     void theQueueHasALimitAndExpires() throws Exception {
-        assertTrue(first.submit(vote("Steve", "A"), 1, NO_PARTY));
-        assertFalse(first.submit(vote("STEVE", "B"), 1, NO_PARTY));
+        assertEquals(SqlStore.Stored.YES, first.submit(vote("Steve", "A"), 1, NO_PARTY));
+        assertEquals(SqlStore.Stored.PLAYER_FULL, first.submit(vote("STEVE", "B"), 1, NO_PARTY));
         assertEquals(1, first.queued(List.of("steve")).size());
         first.expire(NOW + 1);
         assertEquals(0, first.queued(List.of("steve")).size());
         first.submit(new PendingVote("A", "Steve", "", NOW - 5000), 5, NO_PARTY);
         assertTrue(claim(first, STEVE, "Steve").isEmpty());
-        first.submit(vote("Steve", "A"), 5, NO_PARTY);
+        first.submit(vote("Steve", "C"), 5, NO_PARTY);
         assertEquals(1, first.clearQueued(List.of("steve", "nobody")));
     }
 
@@ -152,12 +190,12 @@ class SqlStoreTest {
         assertEquals(0, update.state().partyCount());
 
         long party = update.parties().get(0);
-        assertEquals(Set.of(STEVE), first.claimParty(party, Set.of(STEVE)));
-        assertEquals(Set.of(), second.claimParty(party, Set.of(STEVE)));
+        assertEquals(Set.of(STEVE), first.claimParty(party, Set.of(STEVE), Map.of()));
+        assertEquals(Set.of(), second.claimParty(party, Set.of(STEVE), Map.of()));
         assertEquals(List.of(), claim(first, STEVE, "Steve").prizes());
         SqlStore.Claim offline = claim(second, ALEX, "Alex");
         assertEquals(1, offline.prizes().size());
-        assertEquals(Set.of(), first.claimParty(party, Set.of(ALEX)));
+        assertEquals(Set.of(), first.claimParty(party, Set.of(ALEX), Map.of()));
         // put back, it can be had again, but still once
         second.putBack(ALEX, List.of(), offline.prizes());
         assertEquals(1, claim(first, ALEX, "Alex").prizes().size());
@@ -208,7 +246,7 @@ class SqlStoreTest {
         assertEquals(1, won.get(0).rank());
         assertEquals(2, won.get(0).votes());
         assertTrue(first.claim(ALEX, "Alex", Set.of("alex"), later).isEmpty());
-        assertEquals(2, first.edit(STEVE, "Steve", later, stats -> { }).total());
+        assertEquals(2, first.edit(STEVE, "Steve", later, (stats, open) -> { }).total());
         // set back, the same week does not pay again
         first.closeFinished(new SqlStore.Counting(later.rules(), later.rewardedPlaces(), 0, NOW - 30 * 86_400_000L));
         first.closeFinished(counting(Set.of(1)));
@@ -224,7 +262,7 @@ class SqlStoreTest {
         for (SqlStore store : List.of(first, second)) {
             work.add(pool.submit(() -> {
                 for (int i = 0; i < 40; i++) {
-                    store.submit(vote("Steve", "A"), 1000, rule);
+                    store.submit(vote("Steve", (store == first ? "A" : "B") + i), 1000, rule);
                 }
                 return 0;
             }));
@@ -263,7 +301,7 @@ class SqlStoreTest {
         Prize prize = new Prize(Prize.Kind.WEEK, ALEX, "Alex", 1, 3, "2026-12-14", NOW);
         assertTrue(first.add("abc", List.of(old, alex), List.of(vote("Alex", "B")), List.of(prize), counting(Set.of())));
         assertFalse(second.add("abc", List.of(old), List.of(), List.of(), counting(Set.of())));
-        PlayerStats steve = first.edit(STEVE, "Steve", counting(Set.of()), stats -> { });
+        PlayerStats steve = first.edit(STEVE, "Steve", counting(Set.of()), (stats, open) -> { });
         assertEquals(11, steve.total());
         assertEquals(1, steve.streak());
         assertEquals(9, steve.bestStreak());

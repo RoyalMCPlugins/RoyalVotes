@@ -53,12 +53,18 @@
             <artifactId>royal-common</artifactId>
             <version>2026.52.0</version>
         </dependency>
-        <!-- Only for storage.type MYSQL; the server downloads these from plugin.yml. -->
+        <!-- For storage.type MYSQL. Shaded, so that servers which keep votes in a file have nothing to
+             download; the driver and slf4j come with the server. -->
         <dependency>
             <groupId>com.zaxxer</groupId>
             <artifactId>HikariCP</artifactId>
             <version>7.1.0</version>
-            <scope>provided</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.slf4j</groupId>
+                    <artifactId>slf4j-api</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>com.mysql</groupId>
@@ -130,6 +136,10 @@
                                 <relocation>
                                     <pattern>com.mystipixel.royalcommon</pattern>
                                     <shadedPattern>com.mystipixel.royalvotes.libs.royalcommon</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.zaxxer.hikari</pattern>
+                                    <shadedPattern>com.mystipixel.royalvotes.libs.hikari</shadedPattern>
                                 </relocation>
                             </relocations>
                         </configuration>

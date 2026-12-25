@@ -24,6 +24,7 @@ public final class JoinListener implements Listener {
         // before the replayed VotifierEvent asks them to add progress to it.
         long delay = Math.max(1, plugin.getConfig().getLong("offline.join-delay-ticks", 60));
         plugin.votes().joinDelayStarted(uuid);
+        plugin.votes().seen(event.getPlayer().getName());
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
             plugin.votes().joinDelayOver(uuid);
             Player player = Bukkit.getPlayer(uuid);

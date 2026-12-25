@@ -11,6 +11,8 @@ import com.mystipixel.royalvotes.data.PaidVote;
 import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.Period;
 import com.mystipixel.royalvotes.data.PlayerStats;
+import com.mystipixel.royalvotes.data.Prize;
+import com.mystipixel.royalvotes.data.StatsEdit;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.party.VoteParty;
 import org.bukkit.Bukkit;
@@ -24,8 +26,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -35,6 +40,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -50,6 +57,7 @@ public final class Network {
     public enum Imported { DONE, ALREADY_IMPORTED, NO_FILE, UNREADABLE, FAILED }
 
     private static final String TABLE_PREFIX = "royalvotes";
+    private static final int MAX_UNSENT = SqlStore.MAX_WAITING;
     private static final String UNSENT_FILE = "unsent-votes.yml";
     private static final int BEAT_SECONDS = 5;
     private static final int RESEND_SECONDS = 15;
@@ -63,6 +71,10 @@ public final class Network {
     private record Look(SqlStore.Update update, int online) {
     }
 
+    /** The players who were here when a party started and have not had its reward yet. */
+    private record Owed(long party, Map<UUID, String> ready, Map<UUID, String> later) {
+    }
+
     private final RoyalVotesPlugin plugin;
     private final VoteService votes;
     private final VoteStore store;
@@ -73,12 +85,17 @@ public final class Network {
     // one per start: a server that crashed is forgotten by itself, and no two servers can share a name by mistake
     private final String server = UUID.randomUUID().toString();
     // votes the database has not confirmed; they go to a file when that takes longer than a moment
-    private final VoteStore unsent;
+    private VoteStore unsent;
     private final List<PendingVote> sending = new ArrayList<>();
 
     // also read by async placeholders
     private volatile Map<String, SqlStore.Waiting> waitingVotes = Map.of();
-    private List<SqlStore.PrizeOwner> waitingPrizes = List.of();
+    // names of other players, as the database told
+    private final Set<String> taken = ConcurrentHashMap.newKeySet();
+    private Set<UUID> prizeOwners = Set.of();
+    private Set<String> prizeNames = Set.of();
+    private final Deque<Owed> owed = new ArrayDeque<>();
+    private boolean payingParty;
     private SqlStore.State state;
     private long lastParty;
     private long clockOffset;
@@ -117,15 +134,30 @@ public final class Network {
             network.lastParty = network.sql.lastParty();
             store.share();
             network.apply(network.sql.poll(null, network.lastParty));
-            if (network.unsent.load() == VoteStore.Loaded.UNREADABLE) {
-                plugin.getLogger().severe("The votes in " + UNSENT_FILE + " are not sent until it is repaired.");
-            }
+            network.loadUnsent();
             network.unsentSaved = !network.unsent.allQueued().isEmpty();
             return network;
         } catch (SQLException | RuntimeException failed) {
             database.close();
             throw failed;
         }
+    }
+
+    private void loadUnsent() throws SQLException {
+        if (unsent.load() != VoteStore.Loaded.UNREADABLE) {
+            return;
+        }
+        Path file = plugin.getDataFolder().toPath().resolve(UNSENT_FILE);
+        Path aside = file.resolveSibling(UNSENT_FILE + ".broken-" + System.currentTimeMillis());
+        try {
+            Files.move(file, aside);
+        } catch (IOException stuck) {
+            throw new SQLException("Could not move the unreadable " + UNSENT_FILE + " aside", stuck);
+        }
+        plugin.getLogger().severe("The votes in " + aside.getFileName() + " were not sent.");
+        unsent.close();
+        unsent = new VoteStore(plugin, UNSENT_FILE);
+        unsent.load();
     }
 
     public void reload(FileConfiguration config) {
@@ -152,20 +184,28 @@ public final class Network {
 
     /** Queue a vote for the whole network. It is paid by the server its player is on, this one included. */
     public void submit(PendingVote vote) {
+        if (unsent.allQueued().size() >= MAX_UNSENT) {
+            plugin.getLogger().warning("Dropped a vote for " + vote.username() + ": " + MAX_UNSENT
+                    + " votes are waiting for the database already.");
+            return;
+        }
         unsent.enqueue(vote, Integer.MAX_VALUE);
-        send(vote);
+        if (!isFailing()) {
+            send(vote);
+        }
     }
 
     private void send(PendingVote vote) {
         int max = votes.maxQueued();
         SqlStore.PartyRule rule = partyRule();
         sending.add(vote);
-        run("store a vote", () -> sql.submit(vote, max, rule), room -> {
+        run("store a vote", () -> sql.submit(vote, max, rule), stored -> {
             sending.remove(vote);
             unsent.removeQueued(vote);
-            if (!room) {
-                plugin.getLogger().warning(vote.username() + " already has " + max + " votes queued; dropped one from "
-                        + vote.service() + ".");
+            if (stored != SqlStore.Stored.YES) {
+                plugin.getLogger().warning((stored == SqlStore.Stored.FULL ? SqlStore.MAX_WAITING + " votes are waiting"
+                        : vote.username() + " already has " + max + " votes queued") + "; dropped one from "
+                        + vote.service() + " for " + vote.username() + ".");
             }
             look();
         }, () -> sending.remove(vote));
@@ -212,14 +252,11 @@ public final class Network {
         String name = player.getName();
         Set<String> names = new HashSet<>();
         votes.queueNames(name).forEach(queued -> names.add(queued.toLowerCase(Locale.ROOT)));
-        for (SqlStore.PrizeOwner prize : waitingPrizes) {
-            if (prize.uuid() == null && votes.isNameOf(prize.name(), name)) {
-                names.add(prize.name());
-            }
-        }
+        votes.namesOf(name, prizeNames).forEach(owner -> names.add(owner.toLowerCase(Locale.ROOT)));
         SqlStore.Counting counting = counting();
         run("take waiting votes", () -> sql.claim(uuid, name, names, counting), claim -> {
             claiming.remove(uuid);
+            taken.addAll(claim.taken());
             if (claim.isEmpty()) {
                 return;
             }
@@ -231,7 +268,9 @@ public final class Network {
                     return null;
                 }, done -> { }, () -> plugin.getLogger().severe(name + " left before " + claim.votes().size()
                         + " vote(s) and " + claim.prizes().size() + " prize(s) could be paid, and they could not be"
-                        + " returned to the database: " + claim.votes().stream().map(PaidVote::vote).toList()));
+                        + " returned to the database. Votes from: " + claim.votes().stream()
+                        .map(vote -> vote.vote().service()).toList() + "; prizes: " + claim.prizes().stream()
+                        .map(prize -> prize.prize().kind() + " " + prize.prize().period()).toList()));
                 return;
             }
             votes.payClaim(here, claim.votes(), claim.prizes().stream().map(SqlStore.ClaimedPrize::prize).toList(),
@@ -242,6 +281,18 @@ public final class Network {
     private SqlStore.Counting counting() {
         long now = System.currentTimeMillis();
         return new SqlStore.Counting(votes.rules(), votes.boards().rewardedPlaces(), now - votes.expireMillis(), now);
+    }
+
+    /** Whether a player of this name is known to have been on one of the servers. Any thread. */
+    public boolean isTaken(String name) {
+        return taken.contains(name.toLowerCase(Locale.ROOT));
+    }
+
+    public void seen(String name) {
+        run("remember a name", () -> {
+            sql.seen(name);
+            return null;
+        }, done -> { }, () -> { });
     }
 
     /** Lowercase names with votes waiting. Any thread. */
@@ -277,8 +328,7 @@ public final class Network {
         return names.stream().map(name -> name.toLowerCase(Locale.ROOT)).toList();
     }
 
-    /** @param edit runs on the database thread, possibly more than once */
-    public void edit(UUID uuid, String name, Consumer<PlayerStats> edit, Consumer<PlayerStats> done) {
+    public void edit(UUID uuid, String name, StatsEdit edit, Consumer<PlayerStats> done) {
         SqlStore.Counting counting = counting();
         run("change a player's votes", () -> sql.edit(uuid, name, counting, edit), stats -> {
             store.mirror(stats);
@@ -322,7 +372,11 @@ public final class Network {
             return;
         }
         SqlStore.Counting counting = counting();
-        run("import data.yml", () -> sql.add(fingerprint, old.all(), old.allQueued(), old.allPrizes(), counting), added -> {
+        List<Prize> prizes = new ArrayList<>(old.allPrizes());
+        for (Period period : Period.values()) {
+            prizes.addAll(wonBeforeImport(old, period, counting));
+        }
+        run("import data.yml", () -> sql.add(fingerprint, old.all(), old.allQueued(), prizes, counting), added -> {
             try {
                 Files.move(file, file.resolveSibling(VoteStore.FILE + ".imported-" + System.currentTimeMillis()));
             } catch (IOException inTheWay) {
@@ -332,6 +386,24 @@ public final class Network {
             look();
             done.accept(added ? Imported.DONE : Imported.ALREADY_IMPORTED);
         }, () -> done.accept(Imported.FAILED));
+    }
+
+    // a week that ended after this server last ran with the file
+    private List<Prize> wonBeforeImport(VoteStore old, Period period, SqlStore.Counting counting) {
+        long key = old.period(period);
+        if (Leaderboards.turn(period, key, votes.currentKey(period)) != Leaderboards.Turn.CLOSE) {
+            return List.of();
+        }
+        List<Prize> won = new ArrayList<>();
+        List<PlayerStats> standing = old.standing(period);
+        for (int place : counting.rewardedPlaces().getOrDefault(period, Set.of())) {
+            if (place >= 1 && place <= standing.size() && standing.get(place - 1).votes(period, key) > 0) {
+                PlayerStats winner = standing.get(place - 1);
+                won.add(new Prize(Prize.kindOf(period), winner.uuid(), winner.name(), place, winner.votes(period, key),
+                        period.label(key), counting.now()));
+            }
+        }
+        return won;
     }
 
     // ---- keeping up
@@ -351,6 +423,7 @@ public final class Network {
             }, done -> { }, () -> { });
         }
         countDown();
+        payParty();
         look();
     }
 
@@ -363,7 +436,7 @@ public final class Network {
         VoteParty party = votes.party();
         SqlStore.State before = state;
         long since = lastParty;
-        int here = payHere ? (int) Bukkit.getOnlinePlayers().stream().filter(votes::isReady).count() : 0;
+        int here = (int) Bukkit.getOnlinePlayers().stream().filter(votes::isReady).count();
         boolean beat = seconds % BEAT_SECONDS == 0 || before.partyPending();
         boolean advance = before.partyPending() && party.enabled() || before.partyStartsAt() != 0;
         long now = clock();
@@ -406,8 +479,16 @@ public final class Network {
         SqlStore.State before = state;
         state = update.state();
         clockOffset = update.databaseTime() - System.currentTimeMillis();
-        waitingVotes = Map.copyOf(update.votes());
-        waitingPrizes = update.prizes();
+        waitingVotes = Collections.unmodifiableMap(update.votes());
+        prizeOwners = new HashSet<>();
+        prizeNames = new HashSet<>();
+        for (SqlStore.PrizeOwner prize : update.prizes()) {
+            if (prize.uuid() != null) {
+                prizeOwners.add(prize.uuid());
+            } else {
+                prizeNames.add(prize.name());
+            }
+        }
         store.mirror(state.partyCount(), state.partyPending(), state.week(), state.month());
         update.players().forEach(store::mirror);
         if (before == null) {
@@ -427,7 +508,7 @@ public final class Network {
     }
 
     private void payPresent() {
-        if (!payHere || waitingVotes.isEmpty() && waitingPrizes.isEmpty()) {
+        if (!payHere || waitingVotes.isEmpty() && prizeOwners.isEmpty() && prizeNames.isEmpty()) {
             return;
         }
         for (Player player : List.copyOf(Bukkit.getOnlinePlayers())) {
@@ -438,9 +519,9 @@ public final class Network {
     }
 
     private boolean isWaiting(Player player) {
-        return votes.queuedCount(player.getName()) > 0 || waitingPrizes.stream().anyMatch(prize ->
-                prize.uuid() != null ? prize.uuid().equals(player.getUniqueId())
-                        : votes.isNameOf(prize.name(), player.getName()));
+        return prizeOwners.contains(player.getUniqueId()) || votes.queuedCount(player.getName()) > 0
+                || votes.namesOf(player.getName(), prizeNames).stream()
+                .anyMatch(name -> prizeNames.contains(name.toLowerCase(Locale.ROOT)));
     }
 
     // ---- vote parties
@@ -471,47 +552,55 @@ public final class Network {
         return System.currentTimeMillis() + clockOffset;
     }
 
-    private void hold(long id) {
-        VoteParty party = votes.party();
-        List<UUID> ready = new ArrayList<>();
-        Map<UUID, String> later = new HashMap<>();
-        List<Player> players = payHere ? List.copyOf(Bukkit.getOnlinePlayers()) : List.of();
-        for (Player player : players) {
-            if (votes.isReady(player)) {
-                ready.add(player.getUniqueId());
-            } else {
-                later.put(player.getUniqueId(), player.getName());
-            }
-        }
-        party.begin(players);
-        if (!party.hasReward() || players.isEmpty()) {
+    private void hold(long party) {
+        List<Player> players = List.copyOf(Bukkit.getOnlinePlayers());
+        votes.party().begin(players);
+        if (players.isEmpty() || !votes.party().hasReward()) {
             return;
         }
-        Map<UUID, String> names = new HashMap<>();
-        players.forEach(player -> names.put(player.getUniqueId(), player.getName()));
-        run("pay a vote party", () -> {
-            if (!later.isEmpty()) {
-                sql.keepPartyPrizes(id, later, false);
-            }
-            return sql.claimParty(id, ready);
-        }, unpaid -> {
+        Map<UUID, String> ready = new HashMap<>();
+        // on a lobby, and for those who are still joining
+        Map<UUID, String> later = new HashMap<>();
+        for (Player player : players) {
+            (payHere && votes.isReady(player) ? ready : later).put(player.getUniqueId(), player.getName());
+        }
+        owed.add(new Owed(party, ready, later));
+        payParty();
+    }
+
+    // tried again every second until the database has taken it
+    private void payParty() {
+        Owed next = owed.peek();
+        if (next == null || payingParty) {
+            return;
+        }
+        payingParty = true;
+        run("pay a vote party", () -> sql.claimParty(next.party(), next.ready().keySet(), next.later()), unpaid -> {
+            payingParty = false;
+            owed.remove(next);
             Map<UUID, String> left = new HashMap<>();
             for (UUID uuid : unpaid) {
                 Player player = Bukkit.getPlayer(uuid);
                 if (closing || player == null || !player.isOnline()) {
-                    left.put(uuid, names.get(uuid));
+                    left.put(uuid, next.ready().get(uuid));
                 } else {
-                    party.reward(player);
+                    votes.party().reward(player);
                 }
             }
             if (!left.isEmpty()) {
                 run("keep party rewards for later", () -> {
-                    sql.keepPartyPrizes(id, left, true);
+                    sql.keepPartyPrizes(next.party(), left);
                     return null;
-                }, done -> { }, () -> { });
+                }, done -> { }, () -> plugin.getLogger().severe("These players left before they got the reward of a"
+                        + " vote party, and it could not be kept for them: " + left.values()));
             }
-        }, () -> plugin.getLogger().severe("The database failed while a vote party was being paid; players here did"
-                + " not get its reward: " + names.values()));
+        }, () -> {
+            payingParty = false;
+            if (closing) {
+                plugin.getLogger().severe("The server stopped before the database could record who gets the reward of a"
+                        + " vote party. Not paid: " + next.ready().values() + " " + next.later().values());
+            }
+        });
     }
 
     // ---- plumbing
@@ -523,7 +612,7 @@ public final class Network {
 
     // exactly one of done and failed runs, on the main thread, in the order the work was handed in
     private <T> void run(String what, Callable<T> work, Consumer<T> done, Runnable failed) {
-        db.submit(what, () -> {
+        CompletableFuture<Runnable> next = db.submit(what, () -> {
             try {
                 T result = work.call();
                 if (failing) {
@@ -531,8 +620,8 @@ public final class Network {
                     lastFailureLog = 0;
                     plugin.getLogger().info("The database is back.");
                 }
-                main.execute(() -> done.accept(result));
-            } catch (Exception broken) {
+                return () -> done.accept(result);
+            } catch (Exception | Error broken) {
                 failing = true;
                 long now = System.nanoTime();
                 if (lastFailureLog == 0 || now - lastFailureLog >= FAILURE_LOG_INTERVAL_NANOS) {
@@ -540,9 +629,11 @@ public final class Network {
                     plugin.getLogger().log(Level.SEVERE, "Database problem (" + what + "). New votes are kept in "
                             + UNSENT_FILE + " and nothing is paid until it is back", broken);
                 }
-                main.execute(failed);
+                return failed;
             }
         });
+        // without a next step when the server stops before it is this one's turn
+        next.whenComplete((step, dropped) -> main.execute(step != null ? step : failed));
     }
 
     /** Votes that still have to be stored because the database was away. */

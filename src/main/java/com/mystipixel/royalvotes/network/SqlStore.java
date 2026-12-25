@@ -9,8 +9,10 @@ import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.Period;
 import com.mystipixel.royalvotes.data.PlayerStats;
 import com.mystipixel.royalvotes.data.Prize;
+import com.mystipixel.royalvotes.data.StatsEdit;
 import com.mystipixel.royalvotes.data.VoteRules;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -27,7 +29,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
-import java.util.function.Consumer;
 
 /**
  * Votes shared by several servers through one database. A vote is queued here by whichever server received it,
@@ -44,6 +45,8 @@ final class SqlStore {
     /** A server that has not reported for this long is off. */
     private static final long SERVER_TIMEOUT_MILLIS = 20_000;
     private static final long KEEP_PARTIES_MILLIS = 60L * 86_400_000L;
+    /** Votes that can wait in total, so that a flood of made-up names cannot slow every server down. */
+    static final int MAX_WAITING = 50_000;
     /** Places kept of a finished week or month, for the announcement on every server. */
     private static final int KEPT_PLACES = 100;
 
@@ -67,6 +70,14 @@ final class SqlStore {
         }
     }
 
+    enum Stored {
+        YES,
+        /** its player has too many votes waiting */
+        PLAYER_FULL,
+        /** too many votes are waiting altogether */
+        FULL
+    }
+
     record Waiting(int votes, long newest) {
     }
 
@@ -77,8 +88,12 @@ final class SqlStore {
     record ClaimedPrize(Prize prize, long party) {
     }
 
-    /** What a server has to pay to one player. */
-    record Claim(List<PaidVote> votes, List<ClaimedPrize> prizes, PlayerStats stats) {
+    /**
+     * What a server has to pay to one player.
+     *
+     * @param taken the names asked for that belong to somebody else, whose votes were left alone
+     */
+    record Claim(List<PaidVote> votes, List<ClaimedPrize> prizes, PlayerStats stats, Set<String> taken) {
         boolean isEmpty() {
             return votes.isEmpty() && prizes.isEmpty();
         }
@@ -118,7 +133,7 @@ final class SqlStore {
                 (connection, unused, from, to) -> {
                     String id = dialect == Dialect.MYSQL ? "BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY"
                             : "INTEGER PRIMARY KEY AUTOINCREMENT";
-                    String end = dialect == Dialect.MYSQL ? ") CHARACTER SET utf8mb4" : ")";
+                    String end = dialect == Dialect.MYSQL ? ") ENGINE=InnoDB CHARACTER SET utf8mb4" : ")";
                     try (Statement sql = connection.createStatement()) {
                         sql.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "state"
                                 + " (name VARCHAR(32) NOT NULL PRIMARY KEY, amount BIGINT NOT NULL" + end);
@@ -153,6 +168,11 @@ final class SqlStore {
                                 + end);
                         sql.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "imports"
                                 + " (id VARCHAR(64) NOT NULL PRIMARY KEY, created BIGINT NOT NULL" + end);
+                        sql.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "received"
+                                + " (ref CHAR(36) NOT NULL PRIMARY KEY, received BIGINT NOT NULL" + end);
+                        sql.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "names"
+                                + " (name_key VARCHAR(64) NOT NULL PRIMARY KEY" + end);
+                        index(sql, "received", "received");
                         index(sql, "players", "changed");
                         index(sql, "votes", "name_key");
                         index(sql, "prizes", "name_key");
@@ -185,13 +205,23 @@ final class SqlStore {
 
     // ---- votes
 
-    /** Queue a vote and count it towards the party. Returns false when its player has too many votes waiting. */
-    boolean submit(PendingVote vote, int maxPerPlayer, PartyRule party) throws SQLException {
+    /**
+     * Queue a vote and count it towards the party. Safe to repeat when it is not known whether it worked: the
+     * same vote is stored once.
+     */
+    Stored submit(PendingVote vote, int maxPerPlayer, PartyRule party) throws SQLException {
+        String ref = UUID.nameUUIDFromBytes((vote.receivedAt() + "\n" + vote.username() + "\n" + vote.service() + "\n"
+                + vote.address()).getBytes(StandardCharsets.UTF_8)).toString();
         return change((connection, change) -> {
-            String key = key(vote.username());
-            boolean room = number(connection, "SELECT COUNT(*) FROM " + prefix + "votes WHERE name_key = ?", key)
-                    < maxPerPlayer;
-            if (room) {
+            if (update(connection, dialect.insertIgnore() + " INTO " + prefix + "received (ref, received)"
+                    + " VALUES (?, ?)", ref, vote.receivedAt()) == 0) {
+                return Stored.YES;
+            }
+            Stored room = number(connection, "SELECT COUNT(*) FROM " + prefix + "votes WHERE name_key = ?",
+                    key(vote.username())) >= maxPerPlayer ? Stored.PLAYER_FULL
+                    : number(connection, "SELECT COUNT(*) FROM " + prefix + "votes") >= MAX_WAITING ? Stored.FULL
+                    : Stored.YES;
+            if (room == Stored.YES) {
                 insertVote(connection, vote, null);
             }
             if (party.enabled()) {
@@ -228,14 +258,23 @@ final class SqlStore {
      * Take everything that is waiting for a player, and count the votes. Once this returns, no other server can
      * get them, so the caller must pay them or call {@link #putBack}.
      *
-     * @param names lowercase names the player's votes and prizes may be under
+     * @param names lowercase names the player's votes and prizes may be under. One that is not their own is left
+     *              out when a player of that name has been on any of the servers
      */
     Claim claim(UUID uuid, String name, Collection<String> names, Counting counting) throws SQLException {
         return change((connection, change) -> {
             closeFinished(connection, change, counting);
             State state = state(connection);
-            String in = marks(names.size());
+            Set<String> taken = new HashSet<>();
+            for (String other : names) {
+                if (!other.equals(key(name)) && number(connection, "SELECT COUNT(*) FROM " + prefix
+                        + "names WHERE name_key = ?", other) > 0) {
+                    taken.add(other);
+                }
+            }
             List<Object> keys = new ArrayList<>(names);
+            keys.removeAll(taken);
+            String in = marks(keys.size());
 
             PlayerStats stats = player(connection, uuid, name);
             List<PaidVote> votes = new ArrayList<>();
@@ -259,8 +298,14 @@ final class SqlStore {
             if (counted) {
                 save(connection, stats, change);
             }
-            return new Claim(votes, takePrizes(connection, uuid, keys), stats);
+            return new Claim(votes, takePrizes(connection, uuid, keys), stats, taken);
         });
+    }
+
+    /** Remember that a player of this name exists. */
+    void seen(String name) throws SQLException {
+        db.inTransaction(tx -> update(tx.connection(), dialect.insertIgnore() + " INTO " + prefix
+                + "names (name_key) VALUES (?)", key(name)));
     }
 
     private List<ClaimedPrize> takePrizes(Connection connection, UUID uuid, List<Object> keys) throws SQLException {
@@ -347,11 +392,11 @@ final class SqlStore {
     }
 
     /** Change one player's numbers. Returns them as they are afterwards. */
-    PlayerStats edit(UUID uuid, String name, Counting counting, Consumer<PlayerStats> edit) throws SQLException {
+    PlayerStats edit(UUID uuid, String name, Counting counting, StatsEdit edit) throws SQLException {
         return change((connection, change) -> {
             closeFinished(connection, change, counting);
             PlayerStats stats = player(connection, uuid, name);
-            edit.accept(stats);
+            edit.apply(stats, state(connection)::period);
             save(connection, stats, change);
             return stats;
         });
@@ -363,6 +408,8 @@ final class SqlStore {
             update(connection, "DELETE FROM " + prefix + "votes WHERE received < ?", cutoffMillis);
             update(connection, "DELETE FROM " + prefix + "prizes WHERE kind = ? AND created < ?",
                     Prize.Kind.PARTY.name(), cutoffMillis);
+            // after that long the vote would not be paid any more either
+            update(connection, "DELETE FROM " + prefix + "received WHERE received < ?", cutoffMillis - 86_400_000L);
             long now = now(connection);
             // a prize can still name a party for as long as offline.expire-days, so keep well past that
             long oldest = Math.min(now - KEEP_PARTIES_MILLIS, cutoffMillis - KEEP_PARTIES_MILLIS);
@@ -509,9 +556,16 @@ final class SqlStore {
         }
     }
 
-    /** Of these players, those who have not had the reward of this party yet; from now on they have. */
-    Set<UUID> claimParty(long party, Collection<UUID> players) throws SQLException {
+    /**
+     * Of these players, those who have not had the reward of this party yet; from now on they have.
+     *
+     * @param later players who cannot take it at this moment, for whom it is kept
+     */
+    Set<UUID> claimParty(long party, Collection<UUID> players, Map<UUID, String> later) throws SQLException {
         return change((connection, change) -> {
+            for (Map.Entry<UUID, String> player : later.entrySet()) {
+                keep(connection, party, player);
+            }
             Set<UUID> unpaid = new HashSet<>();
             for (UUID player : players) {
                 if (markPaid(connection, party, player)) {
@@ -522,19 +576,21 @@ final class SqlStore {
         });
     }
 
-    /** Leave the reward of a party for players who cannot take it at this moment. */
-    void keepPartyPrizes(long party, Map<UUID, String> players, boolean marked) throws SQLException {
+    /** Keep a reward from {@link #claimParty} for players who have left meanwhile. */
+    void keepPartyPrizes(long party, Map<UUID, String> players) throws SQLException {
         change((connection, change) -> {
             for (Map.Entry<UUID, String> player : players.entrySet()) {
-                insertPrize(connection, new Prize(Prize.Kind.PARTY, player.getKey(), player.getValue(), 0, 0, "",
-                        System.currentTimeMillis()), party);
-                if (marked) {
-                    update(connection, "DELETE FROM " + prefix + "party_paid WHERE party = ? AND uuid = ?", party,
-                            player.getKey().toString());
-                }
+                keep(connection, party, player);
+                update(connection, "DELETE FROM " + prefix + "party_paid WHERE party = ? AND uuid = ?", party,
+                        player.getKey().toString());
             }
             return null;
         });
+    }
+
+    private void keep(Connection connection, long party, Map.Entry<UUID, String> player) throws SQLException {
+        insertPrize(connection, new Prize(Prize.Kind.PARTY, player.getKey(), player.getValue(), 0, 0, "",
+                System.currentTimeMillis()), party);
     }
 
     // ---- looking for changes

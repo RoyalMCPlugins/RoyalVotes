@@ -186,10 +186,13 @@ leaderboards. A vote is paid once, on the server its player is on, or on the fir
 5. Restart the servers. `storage` is only read at startup.
 6. To keep the votes you already have, run `/royalvotes import` on each server that has a `data.yml`.
    Totals are added together, the longest best streak wins, and the file is renamed so that it
-   cannot be added twice.
+   cannot be added twice. The party counter is not taken over. With thousands of players this can
+   take a minute, so do it at a quiet time.
 
 A vote party starts on all servers at once and pays each player once; `party.min-online` counts the
-players of all servers. Its `global-commands` run on every server.
+players of all servers. Players on a server with `pay-here: false` get the reward when they go to
+another one. The `global-commands` of a party run on every server, so leave them out of all but one
+if they do something for the whole network.
 
 If the database cannot be reached at startup, the plugin disables itself with a message. If it goes
 away later, new votes are kept in `unsent-votes.yml` and stored when it is back; nothing is paid in

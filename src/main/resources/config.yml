@@ -25,12 +25,13 @@ storage:
   # MYSQL (or MARIADB) shares them between all servers that use the same database: a
   # vote is paid on the server its player is on, and there is one vote party counter,
   # one queue and one leaderboard. Put RoyalVotes on every server, with the same
-  # rewards, party and timezone settings. One server receives the votes; set
+  # settings, rewards, streaks, milestones, leaderboards and party sections in
+  # config.yml. One server receives the votes; set
   # listener.enabled to false on the others. "/royalvotes import" adds the data.yml
   # of a server to the database.
   type: FILE
-  # false on a server where players should not get rewards, such as a lobby. Their
-  # votes wait until they go to another server. Only with MYSQL.
+  # false on a server where players should not get rewards, such as a lobby. Votes
+  # and party rewards wait until they go to another server. Only with MYSQL.
   pay-here: true
   mysql:
     host: localhost
@@ -38,7 +39,8 @@ storage:
     database: royalvotes
     username: root
     password: ""
-    properties: "useSSL=false&characterEncoding=utf8&allowPublicKeyRetrieval=true"
+    # For a database that is reached over the internet, use sslMode=REQUIRED.
+    properties: "sslMode=PREFERRED&allowPublicKeyRetrieval=true&characterEncoding=utf8&connectTimeout=10000&socketTimeout=60000"
     pool-size: 3
 
 # Where vote sites connect. The port must be open in your firewall / forwarded by

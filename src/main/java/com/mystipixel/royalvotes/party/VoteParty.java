@@ -103,7 +103,7 @@ public final class VoteParty {
         if (!enabled || announce.isEmpty()) {
             return;
         }
-        for (int now = count; now > before; now--) {
+        for (int now = Math.min(count, required - 1); now > before; now--) {
             int remaining = required - now;
             if (announceAt.contains(remaining)) {
                 Bukkit.broadcast(Text.chat(announce
