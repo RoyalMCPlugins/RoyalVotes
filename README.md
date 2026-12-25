@@ -26,6 +26,7 @@ Requires **Paper 26.2 or newer** and Java 21+.
   again. Reminders on join, and repeated ones if you want them.
 - **Weekly and monthly top voters**, with rewards that are paid by themselves.
 - **Bedrock players** are found when they leave out the prefix Floodgate gives them.
+- **Several servers, one set of votes**, if you want: keep them in MySQL or MariaDB instead of a file.
 - Staff commands, placeholders, and events for other plugins.
 
 ## EcoBattlepass and the rest of the eco suite
@@ -171,6 +172,29 @@ The vote port is reachable by anyone who can reach your server, so:
   `listener.v1-enabled: false`: anyone who has your v1 public key can send votes. With a token per
   site, `listener.require-site-token: true` also switches off the shared `default` token.
 
+## Sharing votes between servers
+
+By default everything is kept in `data.yml`, for one server. With `storage.type: MYSQL` (or `MARIADB`)
+all servers that use the same database share the votes, streaks, queue, party counter and
+leaderboards. A vote is paid once, on the server its player is on, or on the first one they join.
+
+1. Create an empty database, and a user who may create tables in it.
+2. Put RoyalVotes on every server, with the same `rewards`, `streaks`, `milestones`, `party`,
+   `leaderboards` and `settings` in each `config.yml`, and fill in `storage`.
+3. Point your vote sites at one server. Set `listener.enabled: false` on the others.
+4. On a lobby, or anywhere rewards should not be handed out, set `storage.pay-here: false`.
+5. Restart the servers. `storage` is only read at startup.
+6. To keep the votes you already have, run `/royalvotes import` on each server that has a `data.yml`.
+   Totals are added together, the longest best streak wins, and the file is renamed so that it
+   cannot be added twice.
+
+A vote party starts on all servers at once and pays each player once; `party.min-online` counts the
+players of all servers. Its `global-commands` run on every server.
+
+If the database cannot be reached at startup, the plugin disables itself with a message. If it goes
+away later, new votes are kept in `unsent-votes.yml` and stored when it is back; nothing is paid in
+the meantime. The servers' clocks should be right, as they decide which day a vote belongs to.
+
 ## Your files are not overwritten
 
 - A syntax error in `config.yml` (a tab, a bad indent) never costs you the file. `/royalvotes reload`
@@ -196,6 +220,7 @@ The vote port is reachable by anyone who can reach your server, so:
 | `/royalvotes <set\|add\|remove> <player> <what> <number>` | `royalvotes.admin` | Change `total`, `streak`, `best-streak`, `week` or `month`. Pays no rewards; to replace a lost vote, use `fakevote`. |
 | `/royalvotes queue <player> [clear]` | `royalvotes.admin` | Show or drop the votes waiting for a player. |
 | `/royalvotes key`, `/royalvotes token` | `royalvotes.admin` | What to enter on a vote site. Click to copy. |
+| `/royalvotes import` | `royalvotes.admin` | Add this server's `data.yml` to the shared database. |
 | `/royalvotes test` | `royalvotes.admin` | Send a test vote to the listener. It is not counted. |
 
 All command output, including the admin commands, is under `messages:` in `config.yml`. A message

@@ -19,6 +19,28 @@ settings:
   # on your proxy, write the prefix: ".". Blank turns this off.
   bedrock-prefix: auto
 
+# Where votes, streaks and waiting rewards are kept. Changes here need a restart.
+storage:
+  # FILE keeps them in data.yml, for one server.
+  # MYSQL (or MARIADB) shares them between all servers that use the same database: a
+  # vote is paid on the server its player is on, and there is one vote party counter,
+  # one queue and one leaderboard. Put RoyalVotes on every server, with the same
+  # rewards, party and timezone settings. One server receives the votes; set
+  # listener.enabled to false on the others. "/royalvotes import" adds the data.yml
+  # of a server to the database.
+  type: FILE
+  # false on a server where players should not get rewards, such as a lobby. Their
+  # votes wait until they go to another server. Only with MYSQL.
+  pay-here: true
+  mysql:
+    host: localhost
+    port: 3306
+    database: royalvotes
+    username: root
+    password: ""
+    properties: "useSSL=false&characterEncoding=utf8&allowPublicKeyRetrieval=true"
+    pool-size: 3
+
 # Where vote sites connect. The port must be open in your firewall / forwarded by
 # your host, and is what you enter on each vote site along with your server IP.
 listener:
@@ -317,7 +339,7 @@ messages:
 
   # /royalvotes (admin) output.
   admin:
-    usage: "&cUsage: /%label% <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test>"
+    usage: "&cUsage: /%label% <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test|import>"
     reloaded: "&aReloaded. &7Listener: %listener%"
     reload-failed: "&cconfig.yml cannot be read, so nothing was reloaded and the file was left as it is: &f%error%"
     status:
@@ -328,6 +350,13 @@ messages:
       party: "&7Vote party: &f%party%"
       party-progress: "%current%/%required%"
       party-off: "off"
+      storage: "&7Votes are kept in: &f%storage%"
+    # %storage% in the line above
+    storage:
+      file: "data.yml"
+      database: "the shared database"
+      failing: "the shared database, which is NOT answering (%unsent% new vote(s) waiting here)"
+    database-failed: "&cThe database is not answering, so nothing was changed. See the console."
     # %listener% in the lines above
     listener:
       not-started: "not started"
@@ -344,6 +373,7 @@ messages:
       usage: "&cUsage: /%label% fakevote <player> [service]"
       sent: "&aSent a test vote for &f%player%&a via &f%service%&a."
       sent-queued: "&aSent a test vote for &f%player%&a via &f%service%&a. &7They are offline, so it is queued."
+      sent-shared: "&aSent a test vote for &f%player%&a via &f%service%&a. &7It is paid on the server they are on."
       queue-full: "&cTest vote for &f%player%&c via &f%service%&c was dropped: they already have &f%max%&c votes queued (offline.max-per-player)."
       invalid-username: "&cTest vote ignored: &f%player%&c is not a valid player name."
     stats:
@@ -374,6 +404,12 @@ messages:
     token:
       line: "&7Token for &f%service% &8(click to copy)&7: &f%token%"
       none: "&cThere are no tokens: the listener is off, or require-site-token is on without any site token."
+    import:
+      done: "&aAdded the votes from this server's data.yml to the database. &7The file was renamed."
+      already: "&cThis data.yml is in the database already. &7The file was renamed."
+      no-file: "&cThere is no data.yml on this server."
+      unreadable: "&cdata.yml cannot be read, so nothing was imported. See the console."
+      not-shared: "&cVotes are kept in data.yml here. &7Set storage.type to MYSQL first."
     test:
       started: "&7Sending a test vote to the listener on this server..."
       ok: "&aThe listener accepted a %protocol% vote. &7If sites still cannot reach it, check the firewall and port forwarding."

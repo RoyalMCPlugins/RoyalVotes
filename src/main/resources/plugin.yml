@@ -10,6 +10,10 @@ provides: [Votifier]
 # Placeholders in reward text resolve through PlaceholderAPI when it is installed. eco is listed only
 # for ordering, so the libreforge vote trigger is switched on as early as possible.
 softdepend: [PlaceholderAPI, eco, Vault]
+# Only used with storage.type MYSQL.
+libraries:
+  - com.zaxxer:HikariCP:7.1.0
+  - com.mysql:mysql-connector-j:26.7.0
 commands:
   vote:
     description: Show where to vote.
@@ -19,7 +23,7 @@ commands:
     usage: /votetop [all|month|week] [page]
   royalvotes:
     description: RoyalVotes admin tools.
-    usage: /royalvotes <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test>
+    usage: /royalvotes <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test|import>
     aliases: [rv]
     permission: royalvotes.admin
 permissions:

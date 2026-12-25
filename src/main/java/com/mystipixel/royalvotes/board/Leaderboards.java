@@ -16,9 +16,11 @@ import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -29,6 +31,19 @@ import java.util.regex.Pattern;
 public final class Leaderboards {
 
     private static final Pattern PLACE = Pattern.compile("%(player|votes)_(\\d{1,3})%");
+
+    /** A line of a finished week or month. */
+    public record Place(String player, int votes) {
+    }
+
+    /** What to do about the period that is open. */
+    public enum Turn {
+        STAY,
+        /** it is over: pay its winners and open the next */
+        CLOSE,
+        /** none was open yet, or the clock was far ahead: open the one of today without paying anybody */
+        OPEN
+    }
 
     private record Board(Map<Integer, Reward> rewards, List<String> broadcast) {
         static final Board NONE = new Board(Map.of(), List.of());
@@ -64,6 +79,33 @@ public final class Leaderboards {
         }
     }
 
+    public static Turn turn(Period period, long open, long today) {
+        if (open == today) {
+            return Turn.STAY;
+        }
+        if (open == Period.UNSET) {
+            return Turn.OPEN;
+        }
+        long steps = period.steps(open, today);
+        // -1: the timezone setting or the clock moved back across the boundary, so the open one comes again soon
+        return steps > 0 ? Turn.CLOSE : steps == -1 ? Turn.STAY : Turn.OPEN;
+    }
+
+    /** The places that have a reward, per period. */
+    public Map<Period, Set<Integer>> rewardedPlaces() {
+        Map<Period, Set<Integer>> places = new EnumMap<>(Period.class);
+        boards.forEach((period, board) -> {
+            Set<Integer> rewarded = new HashSet<>();
+            board.rewards().forEach((place, reward) -> {
+                if (!reward.isEmpty()) {
+                    rewarded.add(place);
+                }
+            });
+            places.put(period, rewarded);
+        });
+        return places;
+    }
+
     /**
      * Close every period that is over. Called before each vote is counted, so no vote of the new period can
      * land in the old one.
@@ -75,15 +117,12 @@ public final class Leaderboards {
         for (Period period : Period.values()) {
             long now = period.keyOf(rules.dayOf(System.currentTimeMillis()));
             long open = store.period(period);
-            if (open == now) {
+            Turn turn = turn(period, open, now);
+            if (turn == Turn.STAY) {
                 continue;
             }
-            long steps = open == Period.UNSET ? 0 : period.steps(open, now);
-            if (steps > 0) {
+            if (turn == Turn.CLOSE) {
                 won |= close(period, open);
-            } else if (steps == -1) {
-                // the timezone setting or the clock moved back across the boundary: this period is paid already
-                continue;
             }
             store.period(period, now);
             store.saveIfDirty(true);
@@ -109,9 +148,7 @@ public final class Leaderboards {
                 winners.add(place + ". " + winner.name() + " (" + winner.votes(period, key) + ")");
             }
         }
-        for (String line : board.broadcast()) {
-            Bukkit.broadcast(Text.chat(fill(line, period, key, label, standing)));
-        }
+        announce(period, key, standing.stream().map(entry -> new Place(entry.name(), entry.votes(period, key))).toList());
         // a clock that jumps ahead and is set back opens this period again, and must not pay it again
         standing.forEach(entry -> entry.votes(period, key, 0));
         if (!winners.isEmpty()) {
@@ -121,15 +158,25 @@ public final class Leaderboards {
         return !winners.isEmpty();
     }
 
-    private static String fill(String line, Period period, long key, String label, List<PlayerStats> standing) {
+    /** Tell everyone on this server how a week or month ended. Says nothing when nobody voted. */
+    public void announce(Period period, long key, List<Place> standing) {
+        if (standing.isEmpty()) {
+            return;
+        }
+        for (String line : boards.getOrDefault(period, Board.NONE).broadcast()) {
+            Bukkit.broadcast(Text.chat(fill(line, period.label(key), standing)));
+        }
+    }
+
+    static String fill(String line, String label, List<Place> standing) {
         return PLACE.matcher(line.replace("%period%", label)).replaceAll(found -> {
             int place = Integer.parseInt(found.group(2));
             boolean name = found.group(1).equals("player");
             if (place < 1 || place > standing.size()) {
                 return name ? "-" : "0";
             }
-            PlayerStats entry = standing.get(place - 1);
-            return Matcher.quoteReplacement(name ? entry.name() : String.valueOf(entry.votes(period, key)));
+            Place entry = standing.get(place - 1);
+            return Matcher.quoteReplacement(name ? entry.player() : String.valueOf(entry.votes()));
         });
     }
 

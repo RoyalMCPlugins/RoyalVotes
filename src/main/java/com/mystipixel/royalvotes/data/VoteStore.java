@@ -15,6 +15,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -44,6 +45,8 @@ import java.util.logging.Logger;
  * in order. The file each write replaces is kept as {@code data.yml.bak}.
  */
 public final class VoteStore {
+
+    public static final String FILE = "data.yml";
 
     // repeating a failed write every few seconds must not repeat the stack trace that often
     private static final long FAILURE_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
@@ -110,13 +113,22 @@ public final class VoteStore {
     }
 
     public VoteStore(JavaPlugin plugin) {
-        this(plugin, plugin.getDataFolder(), plugin.getLogger());
+        this(plugin, FILE);
+    }
+
+    /** One that keeps its data in another file of the plugin folder. */
+    public VoteStore(JavaPlugin plugin, String fileName) {
+        this(plugin, plugin.getDataFolder(), plugin.getLogger(), fileName);
     }
 
     VoteStore(JavaPlugin plugin, File folder, Logger logger) {
+        this(plugin, folder, logger, FILE);
+    }
+
+    private VoteStore(JavaPlugin plugin, File folder, Logger logger, String fileName) {
         this.plugin = plugin;
         this.logger = logger;
-        this.file = new File(folder, "data.yml");
+        this.file = new File(folder, fileName);
     }
 
     /**
@@ -169,21 +181,21 @@ public final class VoteStore {
                 String cutShort = cutShort(previous);
                 if (cutShort != null) {
                     previous = null;
-                    logger.severe("data.yml.bak cannot be used either (" + cutShort + ").");
+                    logger.severe(file.getName() + ".bak cannot be used either (" + cutShort + ").");
                 }
             } catch (IOException | InvalidConfigurationException | RuntimeException alsoBroken) {
-                logger.severe("data.yml.bak cannot be read either (" + describe(alsoBroken) + ").");
+                logger.severe(file.getName() + ".bak cannot be read either (" + describe(alsoBroken) + ").");
             }
         }
         if (previous == null) {
             usable = false;
-            logger.severe("data.yml cannot be read (" + problem + ") and there is no usable data.yml.bak."
+            logger.severe(file.getName() + " cannot be read (" + problem + ") and there is no usable " + file.getName() + ".bak."
                     + " Vote totals, streaks and queued votes were NOT loaded, and nothing will be saved,"
-                    + " so the file is not overwritten. Repair data.yml (or delete it to start from"
+                    + " so the file is not overwritten. Repair it (or delete it to start from"
                     + " nothing) and restart.");
             return Loaded.UNREADABLE;
         }
-        Path broken = file.toPath().resolveSibling("data.yml.broken-" + LocalDateTime.now().format(BROKEN_SUFFIX));
+        Path broken = file.toPath().resolveSibling(file.getName() + ".broken-" + LocalDateTime.now().format(BROKEN_SUFFIX));
         try {
             Files.copy(file.toPath(), broken, StandardCopyOption.REPLACE_EXISTING);
             // the failed read may have got part of the way
@@ -196,15 +208,45 @@ public final class VoteStore {
         } catch (IOException | RuntimeException failed) {
             clear();
             usable = false;
-            logger.log(Level.SEVERE, "data.yml cannot be read (" + problem + ") and restoring data.yml.bak"
-                    + " failed. Nothing was loaded and nothing will be saved. Repair data.yml and restart.",
+            logger.log(Level.SEVERE, file.getName() + " cannot be read (" + problem + ") and restoring its .bak"
+                    + " failed. Nothing was loaded and nothing will be saved. Repair it and restart.",
                     failed);
             return Loaded.UNREADABLE;
         }
-        logger.severe("data.yml could not be read (" + problem + "). It was kept as " + broken.getFileName()
-                + " and the previous save, data.yml.bak, was loaded instead. Votes received after that"
+        logger.severe(file.getName() + " could not be read (" + problem + "). It was kept as " + broken.getFileName()
+                + " and the previous save was loaded instead. Votes received after that"
                 + " save may be missing.");
         return Loaded.FROM_BACKUP;
+    }
+
+    /** From now on this only mirrors a database: it is changed by {@code mirror} and never saved. */
+    public void share() {
+        usable = false;
+    }
+
+    public void mirror(int partyCount, boolean partyPending, long week, long month) {
+        this.partyCount = partyCount;
+        this.partyPending = partyPending;
+        this.week = week;
+        this.month = month;
+        topStale = true;
+    }
+
+    public void mirror(PlayerStats changed) {
+        stats.put(changed.uuid(), changed);
+        topStale = true;
+    }
+
+    public Collection<PlayerStats> all() {
+        return List.copyOf(stats.values());
+    }
+
+    public List<PendingVote> allQueued() {
+        return pending.values().stream().flatMap(List::stream).toList();
+    }
+
+    public List<Prize> allPrizes() {
+        return List.copyOf(prizes);
     }
 
     private void clear() {
@@ -438,6 +480,17 @@ public final class VoteStore {
         }
     }
 
+    /** Take one queued vote out. */
+    public void removeQueued(PendingVote vote) {
+        List<PendingVote> votes = pending.get(key(vote.username()));
+        if (votes != null && votes.remove(vote)) {
+            if (votes.isEmpty()) {
+                pending.remove(key(vote.username()));
+            }
+            markDirty();
+        }
+    }
+
     /** A copy of what is queued for a name, in no particular order. */
     public List<PendingVote> queued(String username) {
         List<PendingVote> votes = pending.get(key(username));
@@ -592,7 +645,7 @@ public final class VoteStore {
         writer.shutdown();
         try {
             if (!writer.awaitTermination(30, TimeUnit.SECONDS)) {
-                logger.warning("data.yml writer did not finish in 30s; saving anyway.");
+                logger.warning(file.getName() + " writer did not finish in 30s; saving anyway.");
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -710,7 +763,7 @@ public final class VoteStore {
                 long now = System.nanoTime();
                 if (lastFailureLog == 0 || now - lastFailureLog >= FAILURE_LOG_INTERVAL_NANOS) {
                     lastFailureLog = now;
-                    logger.log(Level.SEVERE, "Could not save data.yml; trying again every few seconds and"
+                    logger.log(Level.SEVERE, "Could not save " + file.getName() + "; trying again every few seconds and"
                             + " at shutdown. Vote totals since the last successful save are lost if the"
                             + " server stops before a save succeeds", failed);
                 }
