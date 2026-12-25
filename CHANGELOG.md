@@ -1,3 +1,35 @@
+## 2026.52.1 - 2026-12-25
+
+### Before you update
+- Back up `plugins/RoyalVotes/` first.
+- New settings are now added to your `config.yml` at startup, with their comments. Your own lines are not changed, and the old file is kept as `config.yml.bak-<date>`. Rewards are never added.
+- Four settings are not added when they are missing, because they would change how your server works: `listener.replay-no-timestamp-cooldown-minutes`, `listener.max-connections-per-ip-per-minute`, `party.announce-message` and `party.broadcast`. Copy them from the default file if you want them.
+- If your `config.yml` has no `listener.max-connections-per-ip` line, it is added with 4. Without the line the limit was 6. Behind a tunnel or proxy, set it to 0.
+- Your vote sites need a `service` name under `links.sites` before they have a timer. To show the timer in the `/vote` list, add `%status%` to `links.line` by hand.
+- If Floodgate is on the same server, votes for Bedrock names without the prefix now find their player (`settings.bedrock-prefix: auto`). Leave the setting blank to turn this off.
+- Going back to 2026.52.0 keeps totals, streaks and waiting votes in `data.yml`, but loses site timers, weekly and monthly counts and rewards that still wait for a player. Votes kept in MySQL are not in that file.
+
+### Features
+- A timer per vote site, with `cooldown` (24 hours if left out) or `resets-at` for sites that open at a fixed time.
+- A menu for `/vote` (`links.menu.enabled`). Off by default. `/vote links` still shows the list.
+- Repeated reminders for online players who can vote (`reminder.repeat-minutes`). Off by default.
+- Weekly and monthly top voters: `/votetop week` and `/votetop month`. Counting starts with the first vote after the update.
+- Rewards and a broadcast for the top places under `leaderboards`. Empty by default. Winners who are offline get their reward when they next join.
+- Vote party options, all off by default: a countdown (`party.countdown-seconds`), a minimum number of players (`party.min-online`) and rewards for voters who are offline (`party.reward-offline-voters`), who get it when they next join, within `offline.expire-days`.
+- Several servers can share votes, streaks, the party and the leaderboards through MySQL (`storage.type: MYSQL`). The default is still `FILE`. Changing it needs a restart.
+- To share votes, put 2026.52.1 on every server with the same settings, and set `listener.enabled: false` on all but one. `/royalvotes import` adds a server's `data.yml` to the database, but not its party counter. `storage.pay-here: false` holds rewards back on a lobby.
+- `global-commands` of a shared vote party run on every server. Keep them on one server if they do something for the whole network.
+- Staff commands: `/royalvotes set`, `add`, `remove`, `queue`, `key`, `token` and `test`. They need `royalvotes.admin`.
+- Placeholders for the week, the month and the site timers, and events for other plugins.
+
+### Fixes
+- A reward command that fails no longer stops the rewards after it.
+- Players who are still joining when a vote party starts get its reward once they are ready.
+
+### Not tested
+- A real Floodgate server. The names were tested with the prefix set by hand.
+- MariaDB. Sharing was tested on MySQL 8.4.
+
 ## 2026.52.0 - 2026-12-24
 
 ### Before you update
