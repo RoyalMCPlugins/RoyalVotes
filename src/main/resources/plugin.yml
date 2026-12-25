@@ -12,14 +12,14 @@ provides: [Votifier]
 softdepend: [PlaceholderAPI, eco, Vault]
 commands:
   vote:
-    description: Show the vote links.
-    usage: /vote
+    description: Show where to vote.
+    usage: /vote [links]
   votetop:
     description: Show the players with the most votes.
-    usage: /votetop [page]
+    usage: /votetop [all|month|week] [page]
   royalvotes:
     description: RoyalVotes admin tools.
-    usage: /royalvotes <reload|status|fakevote|stats|party>
+    usage: /royalvotes <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test>
     aliases: [rv]
     permission: royalvotes.admin
 permissions:

@@ -246,4 +246,78 @@ class VoteStoreTest {
         assertEquals(1, store.pendingCount(".steve"));
         assertEquals(0, store.pendingCount("_steve"));
     }
+
+    @Test
+    void sitesPeriodsPrizesAndThePartyLoadBack() {
+        VoteStore store = saved(12);
+        PlayerStats stats = store.peek(STEVE);
+        stats.votedOn("PlanetMinecraft.com", 55L);
+        stats.votes(Period.WEEK, 20_440, 3);
+        stats.votes(Period.MONTH, 24_323, 9);
+        store.period(Period.WEEK, 20_440);
+        store.period(Period.MONTH, 24_323);
+        Prize won = new Prize(Prize.Kind.WEEK, STEVE, "Steve", 1, 3, "2025-12-15", 77L);
+        Prize missed = new Prize(Prize.Kind.PARTY, null, ".Alex", 0, 0, "", 78L);
+        store.addPrize(won);
+        store.addPrize(missed);
+        store.addPartyVoter(".Alex");
+        store.partyPending(4);
+        store.addPartyVoter("Steve");
+        store.close();
+
+        VoteStore loaded = open();
+        assertEquals(VoteStore.Loaded.OK, loaded.load());
+        assertEquals(55L, loaded.peek(STEVE).lastVoteOn("planetminecraft.com"));
+        assertEquals(3, loaded.peek(STEVE).votes(Period.WEEK, 20_440));
+        assertEquals(9, loaded.peek(STEVE).votes(Period.MONTH, 24_323));
+        assertEquals(20_440, loaded.period(Period.WEEK));
+        assertEquals(4, loaded.partyCount());
+        assertTrue(loaded.partyPending());
+        assertEquals(List.of(".Alex"), loaded.startPendingParty());
+        assertFalse(loaded.partyPending());
+        assertEquals(List.of(won), loaded.takePrizes(STEVE, List.of("Renamed")));
+        assertEquals(List.of(), loaded.takePrizes(STEVE, List.of("Steve")));
+        assertEquals(List.of(missed), loaded.takePrizes(UUID.randomUUID(), List.of(".alex")));
+        loaded.partyPending(0);
+        assertEquals(List.of("Steve"), loaded.startPendingParty());
+    }
+
+    @Test
+    void aFileFromBeforeTheseFeaturesLoadsWithNothingToPay() throws IOException {
+        saved(12).close();
+        assertFalse(Files.readString(data()).contains("prizes"));
+        VoteStore store = open();
+        store.load();
+        assertEquals(Period.UNSET, store.period(Period.WEEK));
+        assertFalse(store.partyPending());
+        assertEquals(List.of(), store.standing(Period.WEEK));
+    }
+
+    @Test
+    void theStandingCountsOnlyTheOpenPeriodAndPutsTheEarlierFirst() {
+        VoteStore store = open();
+        store.load();
+        store.period(Period.WEEK, 7);
+        String[] names = {"Late", "Early", "Most", "LastWeek"};
+        int[] votes = {2, 2, 3, 9};
+        long[] last = {200, 100, 300, 50};
+        for (int i = 0; i < names.length; i++) {
+            PlayerStats stats = store.stats(new UUID(0, i + 10), names[i]);
+            stats.votes(Period.WEEK, i == 3 ? 0 : 7, votes[i]);
+            stats.lastVote(last[i]);
+        }
+        assertEquals(List.of("Most", "Early", "Late"),
+                store.standing(Period.WEEK).stream().map(entry -> entry.name()).toList());
+    }
+
+    @Test
+    void onlyPartyPrizesExpire() {
+        VoteStore store = open();
+        store.load();
+        Prize won = new Prize(Prize.Kind.MONTH, STEVE, "Steve", 1, 3, "2025-12", 10L);
+        store.addPrize(won);
+        store.addPrize(new Prize(Prize.Kind.PARTY, null, "Steve", 0, 0, "", 10L));
+        store.expire(11L);
+        assertEquals(List.of(won), store.takePrizes(STEVE, List.of("Steve")));
+    }
 }

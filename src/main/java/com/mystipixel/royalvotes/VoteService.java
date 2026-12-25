@@ -1,11 +1,19 @@
 package com.mystipixel.royalvotes;
 
 import com.mystipixel.royalcommon.hooks.SkyblockSave;
+import com.mystipixel.royalvotes.api.event.RoyalVoteEvent;
+import com.mystipixel.royalvotes.api.event.VoteStreakEvent;
+import com.mystipixel.royalvotes.board.Leaderboards;
+import com.mystipixel.royalvotes.data.PaidVote;
 import com.mystipixel.royalvotes.data.PendingVote;
+import com.mystipixel.royalvotes.data.Period;
 import com.mystipixel.royalvotes.data.PlayerStats;
-import com.mystipixel.royalvotes.data.Streaks;
+import com.mystipixel.royalvotes.data.Prize;
+import com.mystipixel.royalvotes.data.VoteRules;
 import com.mystipixel.royalvotes.data.VoteStore;
+import com.mystipixel.royalvotes.hook.BedrockNames;
 import com.mystipixel.royalvotes.hook.RewardCoins;
+import com.mystipixel.royalvotes.party.VoteParty;
 import com.mystipixel.royalvotes.reward.Reward;
 import com.mystipixel.royalvotes.reward.Thresholds;
 import com.mystipixel.royalvotes.util.Text;
@@ -21,8 +29,8 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,8 +49,6 @@ import java.util.regex.Pattern;
  */
 public final class VoteService {
 
-    // Java names, plus the '.' or '*' prefix Geyser/Floodgate servers put on Bedrock players
-    private static final Pattern USERNAME = Pattern.compile("[.*]?[A-Za-z0-9_]{1,16}");
     private static final Pattern UNSAFE_SERVICE = Pattern.compile("[^A-Za-z0-9._-]");
 
     private record Bonus(String id, double chance, Reward reward) {
@@ -52,8 +58,12 @@ public final class VoteService {
     private final VoteStore store;
     private final SkyblockSave skyblock;
     private final RewardCoins coins;
+    private final VoteParty party;
+    private final Leaderboards boards;
 
-    private ZoneId zone = ZoneId.systemDefault();
+    private VoteRules rules = new VoteRules(ZoneId.systemDefault(), 0);
+    private String bedrockSetting = BedrockNames.AUTO;
+    private BedrockNames bedrock = BedrockNames.OFF;
     private int maxQueued;
     private final Set<QueuedBatch> inFlight = ConcurrentHashMap.newKeySet();
     // joined, but offline.join-delay-ticks have not passed yet
@@ -64,34 +74,29 @@ public final class VoteService {
     private final Map<String, Reward> serviceRewards = new LinkedHashMap<>();
     private final List<Bonus> bonuses = new ArrayList<>();
     private boolean streaksEnabled;
-    private int graceDays;
     private Thresholds streakRewards = new Thresholds();
     private Thresholds milestoneRewards = new Thresholds();
-    private boolean partyEnabled;
-    private int partyRequired;
-    private final Set<Integer> partyAnnounceAt = new HashSet<>();
-    private String partyAnnounce = "";
-    private Reward partyPlayerReward = Reward.NONE;
-    private List<String> partyGlobalCommands = List.of();
-    private String partyBroadcast = "";
-
     public VoteService(RoyalVotesPlugin plugin, VoteStore store) {
         this.plugin = plugin;
         this.store = store;
         this.skyblock = SkyblockSave.register(plugin);
         this.coins = new RewardCoins(plugin);
+        this.party = new VoteParty(plugin, store, coins);
+        this.boards = new Leaderboards(plugin, store, coins);
         // on the first tick: EconGuard may enable after RoyalVotes. Not a softdepend, since EconGuard loads after
         // EcoBits, that can load after libreforge, and libreforge after "Votifier", which this plugin provides.
         Bukkit.getScheduler().runTask(plugin, () -> {
             if (coins.active()) {
                 plugin.getLogger().info("EconGuard detected: coins paid by vote rewards are reported to it.");
             }
+            // Floodgate may enable after RoyalVotes too
+            readBedrockPrefix();
         });
     }
 
     public void reload(FileConfiguration config) {
         String zoneName = config.getString("settings.timezone", "");
-        zone = ZoneId.systemDefault();
+        ZoneId zone = ZoneId.systemDefault();
         if (zoneName != null && !zoneName.isBlank()) {
             try {
                 zone = ZoneId.of(zoneName);
@@ -100,6 +105,9 @@ public final class VoteService {
                         + " (expected e.g. America/Chicago); using the server's.");
             }
         }
+        rules = new VoteRules(zone, Math.max(0, config.getInt("streaks.grace-days", 0)));
+        bedrockSetting = config.getString("settings.bedrock-prefix", BedrockNames.AUTO);
+        readBedrockPrefix();
         maxQueued = Math.max(1, config.getInt("offline.max-per-player", 20));
         expireMillis = Math.max(1, config.getInt("offline.expire-days", 7)) * 86_400_000L;
 
@@ -131,20 +139,17 @@ public final class VoteService {
         }
 
         streaksEnabled = config.getBoolean("streaks.enabled", true);
-        graceDays = Math.max(0, config.getInt("streaks.grace-days", 0));
         streakRewards = Thresholds.load(config.getConfigurationSection("streaks.rewards"),
                 "streaks.rewards", plugin.getLogger());
         milestoneRewards = Thresholds.load(config.getConfigurationSection("milestones"),
                 "milestones", plugin.getLogger());
 
-        partyEnabled = config.getBoolean("party.enabled", true);
-        partyRequired = Math.max(1, config.getInt("party.required", 50));
-        partyAnnounceAt.clear();
-        partyAnnounceAt.addAll(config.getIntegerList("party.announce-remaining"));
-        partyAnnounce = config.getString("party.announce-message", "");
-        partyPlayerReward = Reward.load(config.getConfigurationSection("party.player-reward"));
-        partyGlobalCommands = List.copyOf(config.getStringList("party.global-commands"));
-        partyBroadcast = config.getString("party.broadcast", "");
+        party.reload(config);
+        boards.reload(config);
+    }
+
+    private void readBedrockPrefix() {
+        bedrock = BedrockNames.of(bedrockSetting);
     }
 
     /** What {@link #receive} did with a vote. */
@@ -178,10 +183,11 @@ public final class VoteService {
     }
 
     private Received receive(Vote vote, Executor payouts) {
-        String username = vote.getUsername() == null ? "" : vote.getUsername().trim();
-        if (!USERNAME.matcher(username).matches()) {
-            plugin.getLogger().warning("Ignored a vote from " + vote.getServiceName()
-                    + " for an impossible username (" + username.length() + " characters).");
+        String voted = vote.getUsername() == null ? "" : vote.getUsername().trim();
+        String username = bedrock.resolve(voted, this::isKnown);
+        if (!bedrock.valid(username)) {
+            plugin.getLogger().warning("Ignored a vote from " + sanitiseService(vote.getServiceName())
+                    + " for an impossible username (" + voted.length() + " characters).");
             return Received.INVALID_USERNAME;
         }
         String service = sanitiseService(vote.getServiceName());
@@ -189,7 +195,7 @@ public final class VoteService {
             plugin.getLogger().info("Vote: " + username + " via " + service);
         }
 
-        countTowardsParty(payouts);
+        party.count(username, payouts);
 
         PendingVote pending = new PendingVote(service, username,
                 vote.getAddress() == null ? "" : vote.getAddress(), System.currentTimeMillis());
@@ -216,6 +222,40 @@ public final class VoteService {
         return Received.QUEUED;
     }
 
+    // whether somebody of exactly this name has been on this server
+    private boolean isKnown(String username) {
+        return Bukkit.getPlayerExact(username) != null || store.findByName(username) != null
+                || Bukkit.getOfflinePlayerIfCached(username) != null;
+    }
+
+    /**
+     * The names votes for this player may be stored under: their own, and for a Bedrock player the plain name
+     * they typed on the vote site, unless it belongs to a Java player.
+     */
+    public List<String> queueNames(String player) {
+        List<String> names = new ArrayList<>();
+        names.add(player);
+        for (String queued : store.queuedNames()) {
+            if (bedrock.isFor(queued, player, this::isKnown)) {
+                names.add(queued);
+            }
+        }
+        return names;
+    }
+
+    /** Votes waiting for a player, under any of {@link #queueNames}. */
+    public List<PendingVote> queued(String player) {
+        return queueNames(player).stream().flatMap(name -> store.queued(name).stream())
+                .sorted(Comparator.comparingLong(PendingVote::receivedAt)).toList();
+    }
+
+    /** Drop the votes waiting for a player. Returns how many there were. */
+    public int clearQueued(String player) {
+        int cleared = queueNames(player).stream().mapToInt(name -> store.drain(name).size()).sum();
+        store.saveIfDirty(true);
+        return cleared;
+    }
+
     /** From join until {@link #joinDelayOver}: votes that arrive in between wait for the join task. */
     public void joinDelayStarted(UUID uuid) {
         joining.merge(uuid, 1, Integer::sum);
@@ -228,8 +268,8 @@ public final class VoteService {
     /** Whether a vote received today is waiting in the player's queue, i.e. is about to be paid. */
     public boolean queuedToday(String username) {
         long today = today();
-        for (PendingVote vote : store.queued(username)) {
-            if (Instant.ofEpochMilli(vote.receivedAt()).atZone(zone).toLocalDate().toEpochDay() == today) {
+        for (PendingVote vote : queued(username)) {
+            if (rules.dayOf(vote.receivedAt()).toEpochDay() == today) {
                 return true;
             }
         }
@@ -237,18 +277,21 @@ public final class VoteService {
     }
 
     /**
-     * Pay out what is queued for a player. The emptied queue is written to disk first and the rewards
+     * Pay out what is queued for a player, votes and prizes. The emptied queue is written to disk first and the rewards
      * follow on the next tick, so a crash right after the payout cannot restore the queue and pay it a
      * second time. A batch the player is no longer online for, or that the shutdown catches, goes back
      * in the queue.
      */
     public void deliverQueued(Player player) {
-        List<PendingVote> votes = store.drain(player.getName());
-        if (votes.isEmpty()) {
+        UUID uuid = player.getUniqueId();
+        List<String> names = queueNames(player.getName());
+        List<PendingVote> votes = names.stream().flatMap(name -> store.drain(name).stream())
+                .sorted(Comparator.comparingLong(PendingVote::receivedAt)).toList();
+        List<Prize> prizes = store.takePrizes(uuid, names);
+        if (votes.isEmpty() && prizes.isEmpty()) {
             return;
         }
-        UUID uuid = player.getUniqueId();
-        QueuedBatch batch = new QueuedBatch(votes);
+        QueuedBatch batch = new QueuedBatch(votes, prizes);
         inFlight.add(batch);
         store.saveThen(saved -> {
             try {
@@ -257,7 +300,8 @@ public final class VoteService {
                         payBatch(uuid, batch);
                     } else {
                         // data.yml still holds these votes, so paying now could pay them twice after a crash
-                        plugin.getLogger().warning("Kept " + batch.votes().size() + " queued vote(s) for "
+                        plugin.getLogger().warning("Kept " + batch.votes().size() + " queued vote(s) and "
+                                + batch.prizes().size() + " prize(s) for "
                                 + player.getName() + " until data.yml can be saved.");
                         putBack(batch);
                     }
@@ -271,9 +315,14 @@ public final class VoteService {
     private void putBack(QueuedBatch batch) {
         if (batch.claim()) {
             inFlight.remove(batch);
-            store.requeue(batch.votes());
+            requeue(batch);
             store.saveIfDirty(true);
         }
+    }
+
+    private void requeue(QueuedBatch batch) {
+        store.requeue(batch.votes());
+        batch.prizes().forEach(store::addPrize);
     }
 
     private void payBatch(UUID uuid, QueuedBatch batch) {
@@ -292,11 +341,14 @@ public final class VoteService {
             for (PendingVote vote : batch.votes()) {
                 if (vote.receivedAt() >= cutoff) {
                     delivered++;
-                    deliver(player, vote);
+                    deliver(player, vote, true);
                 }
             }
+            for (Prize prize : batch.prizes()) {
+                payPrize(player, prize);
+            }
         } finally {
-            if (delivered > 0) {
+            if (delivered > 0 || !batch.prizes().isEmpty()) {
                 savePayout(player);
             }
         }
@@ -308,11 +360,23 @@ public final class VoteService {
         }
     }
 
+    private void payPrize(Player player, Prize prize) {
+        if (prize.kind() != Prize.Kind.PARTY) {
+            boards.reward(player, prize);
+            return;
+        }
+        String message = plugin.message("party-missed");
+        if (!message.isEmpty()) {
+            player.sendMessage(Text.chat(message));
+        }
+        party.reward(player);
+    }
+
     /** On disable, before the store closes: unpaid batches go back in the queue so the final save keeps them. */
     public void requeueInFlight() {
         for (QueuedBatch batch : List.copyOf(inFlight)) {
             if (batch.claim()) {
-                store.requeue(batch.votes());
+                requeue(batch);
             }
         }
         inFlight.clear();
@@ -320,10 +384,16 @@ public final class VoteService {
 
     private static final class QueuedBatch {
         private final List<PendingVote> votes;
+        private final List<Prize> prizes;
         private final AtomicBoolean claimed = new AtomicBoolean();
 
-        QueuedBatch(List<PendingVote> votes) {
+        QueuedBatch(List<PendingVote> votes, List<Prize> prizes) {
             this.votes = votes;
+            this.prizes = prizes;
+        }
+
+        List<Prize> prizes() {
+            return prizes;
         }
 
         List<PendingVote> votes() {
@@ -344,7 +414,7 @@ public final class VoteService {
             return;
         }
         try {
-            deliver(player, vote);
+            deliver(player, vote, false);
         } finally {
             savePayout(player);
         }
@@ -362,91 +432,84 @@ public final class VoteService {
         store.saveIfDirty(true);
     }
 
-    private void deliver(Player player, PendingVote vote) {
+    private void deliver(Player player, PendingVote vote, boolean queued) {
         PlayerStats stats = store.stats(player.getUniqueId(), player.getName());
-        long voteDay = Instant.ofEpochMilli(vote.receivedAt()).atZone(zone).toLocalDate().toEpochDay();
-
-        int previousStreak = stats.streak();
-        boolean newStreakDay = stats.lastVoteDay() == PlayerStats.NEVER || voteDay > stats.lastVoteDay();
-        stats.total(stats.total() + 1);
-        stats.streak(Streaks.next(previousStreak, stats.lastVoteDay(), voteDay, graceDays));
-        stats.lastVoteDay(Math.max(stats.lastVoteDay(), voteDay));
-        stats.lastVote(Math.max(stats.lastVote(), vote.receivedAt()));
+        closeFinishedPeriods();
+        PaidVote paid = rules.apply(stats, vote, store.period(Period.WEEK), store.period(Period.MONTH));
         store.markDirty();
+        pay(player, paid, queued);
+    }
 
-        Map<String, String> values = new LinkedHashMap<>();
-        values.put("player", player.getName());
-        values.put("service", vote.service());
-        values.put("total", String.valueOf(stats.total()));
-        values.put("streak", String.valueOf(stats.streak()));
-        values.put("best_streak", String.valueOf(stats.bestStreak()));
-
-        coins.measure(player, "reward", vote.service(), () -> payRewards(player, vote, stats, newStreakDay, values));
+    private void pay(Player player, PaidVote paid, boolean queued) {
+        PendingVote vote = paid.vote();
+        RoyalVoteEvent rewarding = new RoyalVoteEvent(player, vote.service(), paid.total(), paid.streak(), queued,
+                Instant.ofEpochMilli(vote.receivedAt()));
+        Bukkit.getPluginManager().callEvent(rewarding);
+        if (!rewarding.isCancelled()) {
+            coins.measure(player, "reward", vote.service(),
+                    () -> payRewards(player, paid, rewarding.getRewardMultiplier()));
+        }
 
         // Last, so a listener that throws cannot cost the player the rewards above.
+        if (streaksEnabled && paid.newStreakDay()) {
+            Bukkit.getPluginManager().callEvent(new VoteStreakEvent(player, paid.streak(), paid.previousStreak(),
+                    paid.bestStreak()));
+        }
         Vote event = new Vote(vote.service(), player.getName(), vote.address(),
                 String.valueOf(vote.receivedAt() / 1000));
         Bukkit.getPluginManager().callEvent(new VotifierEvent(event));
         plugin.forwardToLibreforge(event);
     }
 
-    private void payRewards(Player player, PendingVote vote, PlayerStats stats, boolean newStreakDay,
-                            Map<String, String> values) {
-        serviceRewards.getOrDefault(vote.service().toLowerCase(), voteReward).give(player, values);
-        for (Bonus bonus : bonuses) {
-            if (ThreadLocalRandom.current().nextDouble(100) < bonus.chance()) {
-                bonus.reward().give(player, values);
+    private void payRewards(Player player, PaidVote paid, int times) {
+        Map<String, String> values = new LinkedHashMap<>();
+        values.put("player", player.getName());
+        values.put("service", paid.vote().service());
+        values.put("total", String.valueOf(paid.total()));
+        values.put("streak", String.valueOf(paid.streak()));
+        values.put("best_streak", String.valueOf(paid.bestStreak()));
+
+        for (int i = 0; i < times; i++) {
+            serviceRewards.getOrDefault(paid.vote().service().toLowerCase(), voteReward).give(player, values);
+            for (Bonus bonus : bonuses) {
+                if (ThreadLocalRandom.current().nextDouble(100) < bonus.chance()) {
+                    bonus.reward().give(player, values);
+                }
             }
         }
         // Once per day, not once per site: five sites on day 7 must not pay the day-7 reward five times.
-        if (streaksEnabled && newStreakDay) {
-            for (Reward reward : streakRewards.matching(stats.streak())) {
+        if (streaksEnabled && paid.newStreakDay()) {
+            for (Reward reward : streakRewards.matching(paid.streak())) {
                 reward.give(player, values);
             }
         }
-        for (Reward reward : milestoneRewards.matching(stats.total())) {
+        for (Reward reward : milestoneRewards.matching(paid.total())) {
             reward.give(player, values);
         }
     }
 
-    private void countTowardsParty(Executor payouts) {
-        if (!partyEnabled) {
-            return;
+    /** Every few seconds, and before a vote is counted: pay the winners of a week or month that is over. */
+    public void closeFinishedPeriods() {
+        if (boards.closeFinished(rules)) {
+            // on the next tick, because this may run in the middle of paying a vote
+            nextTick(() -> {
+                for (Player player : List.copyOf(Bukkit.getOnlinePlayers())) {
+                    if (!joining.containsKey(player.getUniqueId())) {
+                        deliverQueued(player);
+                    }
+                }
+            });
         }
-        int count = store.partyCount() + 1;
-        if (count < partyRequired) {
-            store.partyCount(count);
-            int remaining = partyRequired - count;
-            if (partyAnnounceAt.contains(remaining) && !partyAnnounce.isEmpty()) {
-                Bukkit.broadcast(Text.chat(partyAnnounce
-                        .replace("%remaining%", String.valueOf(remaining))
-                        .replace("%required%", String.valueOf(partyRequired))));
-            }
-            return;
-        }
-        store.partyCount(0);
-        payouts.execute(this::startParty);
+    }
+
+    /** Once a second. */
+    public void tickParty() {
+        party.tick();
     }
 
     /** For {@code /royalvotes party start}; on the next tick for the reason in {@link #receiveFromCommand}. */
     public void startPartyFromCommand() {
-        nextTick(this::startParty);
-    }
-
-    private void startParty() {
-        if (!partyBroadcast.isEmpty()) {
-            Bukkit.broadcast(Text.chat(partyBroadcast));
-        }
-        for (String command : partyGlobalCommands) {
-            if (!command.isBlank()) {
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
-                        command.startsWith("/") ? command.substring(1) : command);
-            }
-        }
-        for (Player online : List.copyOf(Bukkit.getOnlinePlayers())) {
-            coins.measure(online, "party-reward", null,
-                    () -> partyPlayerReward.give(online, Map.of("player", online.getName())));
-        }
+        party.startFromCommand(this::nextTick);
     }
 
     public void expireQueue() {
@@ -465,19 +528,30 @@ public final class VoteService {
         if (stats == null || stats.lastVoteDay() == PlayerStats.NEVER) {
             return 0;
         }
-        return today() - stats.lastVoteDay() <= 1L + graceDays ? stats.streak() : 0;
+        return today() - stats.lastVoteDay() <= 1L + rules.graceDays() ? stats.streak() : 0;
     }
 
-    private long today() {
-        return Instant.now().atZone(zone).toLocalDate().toEpochDay();
+    /** Whether any site is ready for this player, or, without site timers, whether they have yet to vote today. */
+    public boolean canVote(PlayerStats stats) {
+        return plugin.sites().anyTracked() ? !plugin.sites().ready(stats, System.currentTimeMillis()).isEmpty()
+                : !votedToday(stats);
+    }
+
+    /** Today's date, as an epoch day in the configured timezone. */
+    public long today() {
+        return rules.dayOf(System.currentTimeMillis()).toEpochDay();
+    }
+
+    public ZoneId zone() {
+        return rules.zone();
     }
 
     public boolean partyEnabled() {
-        return partyEnabled;
+        return party.enabled();
     }
 
     public int partyRequired() {
-        return partyRequired;
+        return party.required();
     }
 
     public int maxQueued() {
@@ -485,7 +559,8 @@ public final class VoteService {
     }
 
     public int rewardCount() {
-        return 1 + serviceRewards.size() + bonuses.size() + streakRewards.size() + milestoneRewards.size();
+        return 1 + serviceRewards.size() + bonuses.size() + streakRewards.size() + milestoneRewards.size()
+                + boards.rewardCount();
     }
 
     // service names end up inside console commands, so strip anything that could break one

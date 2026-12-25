@@ -1,0 +1,219 @@
+package com.mystipixel.royalvotes.party;
+
+import com.mystipixel.royalvotes.RoyalVotesPlugin;
+import com.mystipixel.royalvotes.api.event.VotePartyEvent;
+import com.mystipixel.royalvotes.data.Prize;
+import com.mystipixel.royalvotes.data.VoteStore;
+import com.mystipixel.royalvotes.hook.RewardCoins;
+import com.mystipixel.royalvotes.reward.Reward;
+import com.mystipixel.royalvotes.util.Text;
+import org.bukkit.Bukkit;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.entity.Player;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executor;
+
+/**
+ * The server-wide vote counter and the party it starts. A full counter makes a party "pending", which the
+ * store remembers across restarts; it starts at once, or first waits for enough players and counts down.
+ * Votes arriving meanwhile count towards the next one. Main thread.
+ */
+public final class VoteParty {
+
+    private static final int NOT_COUNTING = -1;
+
+    private final RoyalVotesPlugin plugin;
+    private final VoteStore store;
+    private final RewardCoins coins;
+
+    private boolean enabled;
+    private int required;
+    private final Set<Integer> announceAt = new HashSet<>();
+    private String announce = "";
+    private Reward playerReward = Reward.NONE;
+    private List<String> globalCommands = List.of();
+    private String broadcast = "";
+    private int minOnline;
+    private String waitingMessage = "";
+    private int countdownSeconds;
+    private final Set<Integer> countdownAt = new HashSet<>();
+    private String countdownMessage = "";
+    private boolean rewardOfflineVoters;
+
+    private int countdown = NOT_COUNTING;
+    private boolean saidWaiting;
+    // left over from before a restart: nobody is online yet, so it must not start before somebody is
+    private boolean leftOver;
+
+    public VoteParty(RoyalVotesPlugin plugin, VoteStore store, RewardCoins coins) {
+        this.plugin = plugin;
+        this.store = store;
+        this.coins = coins;
+        this.leftOver = store.partyPending();
+    }
+
+    public void reload(FileConfiguration config) {
+        enabled = config.getBoolean("party.enabled", true);
+        required = Math.max(1, config.getInt("party.required", 50));
+        announceAt.clear();
+        announceAt.addAll(config.getIntegerList("party.announce-remaining"));
+        announce = config.getString("party.announce-message", "");
+        playerReward = Reward.load(config.getConfigurationSection("party.player-reward"));
+        globalCommands = List.copyOf(config.getStringList("party.global-commands"));
+        broadcast = config.getString("party.broadcast", "");
+        minOnline = Math.max(0, config.getInt("party.min-online", 0));
+        waitingMessage = config.getString("party.waiting-message", "");
+        countdownSeconds = Math.max(0, config.getInt("party.countdown-seconds", 0));
+        countdownAt.clear();
+        countdownAt.addAll(config.getIntegerList("party.countdown-announce"));
+        countdownMessage = config.getString("party.countdown-message", "");
+        rewardOfflineVoters = config.getBoolean("party.reward-offline-voters", false);
+        saidWaiting = false;
+        countdown = Math.min(countdown, countdownSeconds);
+    }
+
+    /** Count a vote that has just arrived, whether or not its player is online. */
+    public void count(String voter, Executor payouts) {
+        if (!enabled) {
+            return;
+        }
+        if (rewardOfflineVoters) {
+            store.addPartyVoter(voter);
+        }
+        int count = store.partyCount() + 1;
+        if (count >= required && !store.partyPending()) {
+            fill(0);
+            advance(payouts);
+            return;
+        }
+        store.partyCount(count);
+        int remaining = required - count;
+        if (announceAt.contains(remaining) && !announce.isEmpty()) {
+            Bukkit.broadcast(Text.chat(announce
+                    .replace("%remaining%", String.valueOf(remaining))
+                    .replace("%required%", String.valueOf(required))));
+        }
+    }
+
+    /** For {@code /royalvotes party start}: does not wait for players, but does count down. */
+    public void startFromCommand(Executor payouts) {
+        if (!store.partyPending()) {
+            fill(0);
+        }
+        if (countdownSeconds > 0 && countdown == NOT_COUNTING) {
+            beginCountdown();
+        } else if (countdownSeconds == 0) {
+            payouts.execute(this::start);
+        }
+    }
+
+    /** Once a second: a pending party that waits for players, or counts down. */
+    public void tick() {
+        if (!enabled && countdown == NOT_COUNTING || !store.partyPending()) {
+            return;
+        }
+        if (countdown == NOT_COUNTING) {
+            advance(Runnable::run);
+            return;
+        }
+        countdown--;
+        if (countdown <= 0) {
+            start();
+        } else if (countdownAt.contains(countdown)) {
+            announceCountdown();
+        }
+    }
+
+    private void fill(int nextCount) {
+        store.partyPending(nextCount);
+        saidWaiting = false;
+        countdown = NOT_COUNTING;
+    }
+
+    private void advance(Executor payouts) {
+        int online = Bukkit.getOnlinePlayers().size();
+        if (online < Math.max(minOnline, leftOver ? 1 : 0)) {
+            if (!saidWaiting && !waitingMessage.isEmpty() && online > 0) {
+                Bukkit.broadcast(Text.chat(waitingMessage
+                        .replace("%needed%", String.valueOf(minOnline))
+                        .replace("%online%", String.valueOf(online))));
+            }
+            saidWaiting |= online > 0;
+        } else if (countdownSeconds > 0) {
+            beginCountdown();
+        } else {
+            payouts.execute(this::start);
+        }
+    }
+
+    private void beginCountdown() {
+        countdown = countdownSeconds;
+        announceCountdown();
+    }
+
+    private void announceCountdown() {
+        if (!countdownMessage.isEmpty()) {
+            Bukkit.broadcast(Text.chat(countdownMessage.replace("%seconds%", String.valueOf(countdown))));
+        }
+    }
+
+    private void start() {
+        if (!store.partyPending()) {
+            return;
+        }
+        countdown = NOT_COUNTING;
+        leftOver = false;
+        List<Player> players = List.copyOf(Bukkit.getOnlinePlayers());
+        queueForOffline(store.startPendingParty(), players);
+        if (store.partyCount() >= required) {
+            // filled again while this one was waiting
+            fill(store.partyCount() - required);
+        }
+        // before anything is paid, so a crash cannot hold the same party again
+        store.saveIfDirty(true);
+
+        if (!broadcast.isEmpty()) {
+            Bukkit.broadcast(Text.chat(broadcast));
+        }
+        Bukkit.getPluginManager().callEvent(new VotePartyEvent(players));
+        for (String command : globalCommands) {
+            if (!command.isBlank()) {
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
+                        command.startsWith("/") ? command.substring(1) : command);
+            }
+        }
+        for (Player online : players) {
+            reward(online);
+        }
+    }
+
+    private void queueForOffline(List<String> voters, List<Player> online) {
+        if (!rewardOfflineVoters || playerReward.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (String voter : voters) {
+            if (online.stream().noneMatch(player -> player.getName().equalsIgnoreCase(voter))) {
+                store.addPrize(new Prize(Prize.Kind.PARTY, null, voter, 0, 0, "", now));
+            }
+        }
+    }
+
+    /** The party reward, for a player at the party or one who voted for it and joined later. */
+    public void reward(Player player) {
+        coins.measure(player, "party-reward", null,
+                () -> playerReward.give(player, Map.of("player", player.getName())));
+    }
+
+    public boolean enabled() {
+        return enabled;
+    }
+
+    public int required() {
+        return required;
+    }
+}
