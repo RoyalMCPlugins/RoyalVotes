@@ -225,9 +225,12 @@ reminder:
   # Best with a "service" on your links.sites, since the plugin then knows which
   # sites are ready; without one it only looks whether they voted today. 0 is off.
   repeat-minutes: 0
-  # %sites% and %sites_ready% are the names and the number of the sites that are ready.
   messages:
     - "&a&lVOTE &8» &7You have not voted today. &e/vote &7for rewards!"
+  # For the repeated reminder, when sites have a "service". %sites% and %sites_ready%
+  # are the names and the number of the sites the player can vote on now.
+  repeat-messages:
+    - "&a&lVOTE &8» &7You can vote on &f%sites%&7. &e/vote &7for rewards!"
 
 # /vote. Lines with an http(s) url are clickable.
 # Header and footer placeholders: %total% %streak% %party_current% %party_required%

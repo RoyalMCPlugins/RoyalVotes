@@ -275,9 +275,9 @@ class VoteStoreTest {
         assertTrue(loaded.partyPending());
         assertEquals(List.of(".Alex"), loaded.startPendingParty());
         assertFalse(loaded.partyPending());
-        assertEquals(List.of(won), loaded.takePrizes(STEVE, List.of("Renamed")));
-        assertEquals(List.of(), loaded.takePrizes(STEVE, List.of("Steve")));
-        assertEquals(List.of(missed), loaded.takePrizes(UUID.randomUUID(), List.of(".alex")));
+        assertEquals(List.of(won), loaded.takePrizes(STEVE, "Renamed"::equalsIgnoreCase));
+        assertEquals(List.of(), loaded.takePrizes(STEVE, "Steve"::equalsIgnoreCase));
+        assertEquals(List.of(missed), loaded.takePrizes(UUID.randomUUID(), ".alex"::equalsIgnoreCase));
         loaded.partyPending(0);
         assertEquals(List.of("Steve"), loaded.startPendingParty());
     }
@@ -311,6 +311,17 @@ class VoteStoreTest {
     }
 
     @Test
+    void twoSpellingsOnOnePartyListAreOnePrize() {
+        VoteStore store = open();
+        store.load();
+        store.addPrize(new Prize(Prize.Kind.PARTY, null, "Steve", 0, 0, "", 10L));
+        store.addPrize(new Prize(Prize.Kind.PARTY, null, ".Steve", 0, 0, "", 10L));
+        store.addPrize(new Prize(Prize.Kind.PARTY, null, ".Steve", 0, 0, "", 20L));
+        assertEquals(2, store.takePrizes(STEVE, name -> name.endsWith("Steve")).size());
+        assertEquals(0, store.takePrizes(STEVE, name -> true).size());
+    }
+
+    @Test
     void onlyPartyPrizesExpire() {
         VoteStore store = open();
         store.load();
@@ -318,6 +329,6 @@ class VoteStoreTest {
         store.addPrize(won);
         store.addPrize(new Prize(Prize.Kind.PARTY, null, "Steve", 0, 0, "", 10L));
         store.expire(11L);
-        assertEquals(List.of(won), store.takePrizes(STEVE, List.of("Steve")));
+        assertEquals(List.of(won), store.takePrizes(STEVE, "Steve"::equalsIgnoreCase));
     }
 }

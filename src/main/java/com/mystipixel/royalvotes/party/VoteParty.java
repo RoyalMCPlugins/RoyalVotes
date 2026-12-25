@@ -197,7 +197,7 @@ public final class VoteParty {
         }
         long now = System.currentTimeMillis();
         for (String voter : voters) {
-            if (online.stream().noneMatch(player -> player.getName().equalsIgnoreCase(voter))) {
+            if (online.stream().noneMatch(player -> plugin.votes().isNameOf(voter, player.getName()))) {
                 store.addPrize(new Prize(Prize.Kind.PARTY, null, voter, 0, 0, "", now));
             }
         }

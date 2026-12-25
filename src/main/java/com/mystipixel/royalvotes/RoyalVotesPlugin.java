@@ -476,7 +476,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             // that failed to parse would replace the owner's file with little more than this token.
             if (configProblem().isEmpty()) {
                 getConfig().set("listener.tokens.default", generated);
-                saveConfig();
+                saveToken(generated);
                 getLogger().info("Generated a v2 token; it is in config.yml under listener.tokens.default.");
             } else {
                 getLogger().warning("config.yml cannot be read, so the generated v2 token was not saved"
@@ -484,6 +484,22 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             }
         }
         return Map.copyOf(tokens);
+    }
+
+    // only that one line: saveConfig() rewrites the whole file, and the owner's layout with it
+    private void saveToken(String token) {
+        File file = new File(getDataFolder(), "config.yml");
+        try {
+            Optional<String> filled = ConfigFiles.withDefaultToken(Files.readString(file.toPath()), token);
+            if (filled.isPresent()) {
+                AtomicFiles.write(file.toPath(), filled.get(), false);
+                return;
+            }
+        } catch (IOException unreadable) {
+            getLogger().log(Level.WARNING, "Could not write the v2 token into config.yml; saving the whole file"
+                    + " instead", unreadable);
+        }
+        saveConfig();
     }
 
     // called on a connection thread

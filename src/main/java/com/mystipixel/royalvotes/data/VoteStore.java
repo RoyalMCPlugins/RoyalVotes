@@ -15,8 +15,8 @@ import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -31,6 +31,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -453,15 +454,21 @@ public final class VoteStore {
         markDirty();
     }
 
-    /** Remove and return the prizes of this player: by UUID, or by name where no UUID was known. */
-    public List<Prize> takePrizes(UUID uuid, Collection<String> names) {
+    /**
+     * Remove and return the prizes of this player: by UUID, or by name where no UUID was known. A Bedrock player
+     * can be on the list of one vote party under two spellings; that is still one prize.
+     */
+    public List<Prize> takePrizes(UUID uuid, Predicate<String> isName) {
         List<Prize> taken = prizes.stream().filter(prize -> prize.uuid() != null ? prize.uuid().equals(uuid)
-                : names.stream().anyMatch(prize.username()::equalsIgnoreCase)).toList();
-        if (!taken.isEmpty()) {
-            prizes.removeAll(taken);
-            markDirty();
+                : isName.test(prize.username())).toList();
+        if (taken.isEmpty()) {
+            return taken;
         }
-        return taken;
+        prizes.removeAll(taken);
+        markDirty();
+        Set<Long> parties = new HashSet<>();
+        return taken.stream().filter(prize -> prize.kind() != Prize.Kind.PARTY || parties.add(prize.createdAt()))
+                .toList();
     }
 
     public int pendingCount(String username) {

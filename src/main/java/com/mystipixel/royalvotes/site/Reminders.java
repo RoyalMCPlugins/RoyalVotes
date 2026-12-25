@@ -22,6 +22,7 @@ public final class Reminders {
     private boolean enabled;
     private long repeatMillis;
     private List<String> messages = List.of();
+    private List<String> repeatMessages = List.of();
 
     public Reminders(RoyalVotesPlugin plugin) {
         this.plugin = plugin;
@@ -31,6 +32,7 @@ public final class Reminders {
         enabled = config.getBoolean("reminder.enabled", true);
         repeatMillis = Math.max(0, config.getLong("reminder.repeat-minutes", 0)) * 60_000L;
         messages = List.copyOf(config.getStringList("reminder.messages"));
+        repeatMessages = List.copyOf(config.getStringList("reminder.repeat-messages"));
     }
 
     /** @param votesWaiting whether votes of today are about to be paid to the player */
@@ -38,7 +40,7 @@ public final class Reminders {
         last.put(player.getUniqueId(), System.currentTimeMillis());
         PlayerStats stats = plugin.store().peek(player.getUniqueId());
         if (enabled && !votesWaiting && !plugin.votes().votedToday(stats)) {
-            send(player, stats);
+            send(player, stats, messages);
         }
     }
 
@@ -58,15 +60,16 @@ public final class Reminders {
             PlayerStats stats = plugin.store().peek(player.getUniqueId());
             if (plugin.votes().canVote(stats)) {
                 last.put(player.getUniqueId(), now);
-                send(player, stats);
+                // without site timers this only runs for players who have not voted today, as on joining
+                send(player, stats, plugin.sites().anyTracked() ? repeatMessages : messages);
             }
         }
     }
 
-    private void send(Player player, PlayerStats stats) {
+    private void send(Player player, PlayerStats stats, List<String> lines) {
         List<VoteSite> ready = plugin.sites().ready(stats, System.currentTimeMillis());
         String names = ready.stream().map(VoteSite::name).collect(Collectors.joining(", "));
-        for (String line : messages) {
+        for (String line : lines) {
             player.sendMessage(Text.chat(Text.fill(line, "sites", names, "sites_ready", String.valueOf(ready.size()))));
         }
     }

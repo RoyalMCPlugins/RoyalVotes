@@ -228,6 +228,11 @@ public final class VoteService {
                 || Bukkit.getOfflinePlayerIfCached(username) != null;
     }
 
+    /** Whether a name from a vote is this player's: their own, or the one a Bedrock player types on vote sites. */
+    public boolean isNameOf(String voted, String player) {
+        return voted.equalsIgnoreCase(player) || bedrock.isFor(voted, player, this::isKnown);
+    }
+
     /**
      * The names votes for this player may be stored under: their own, and for a Bedrock player the plain name
      * they typed on the vote site, unless it belongs to a Java player.
@@ -236,7 +241,7 @@ public final class VoteService {
         List<String> names = new ArrayList<>();
         names.add(player);
         for (String queued : store.queuedNames()) {
-            if (bedrock.isFor(queued, player, this::isKnown)) {
+            if (!queued.equalsIgnoreCase(player) && isNameOf(queued, player)) {
                 names.add(queued);
             }
         }
@@ -287,7 +292,7 @@ public final class VoteService {
         List<String> names = queueNames(player.getName());
         List<PendingVote> votes = names.stream().flatMap(name -> store.drain(name).stream())
                 .sorted(Comparator.comparingLong(PendingVote::receivedAt)).toList();
-        List<Prize> prizes = store.takePrizes(uuid, names);
+        List<Prize> prizes = store.takePrizes(uuid, name -> isNameOf(name, player.getName()));
         if (votes.isEmpty() && prizes.isEmpty()) {
             return;
         }
