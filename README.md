@@ -21,7 +21,13 @@ Requires **Paper 26.2 or newer** and Java 21+.
   broadcasts, with PlaceholderAPI support.
 - **Streaks and milestones**, each at exact counts (`7`) or repeating (`every-7`).
 - **Vote parties** — a server-wide counter that rewards everyone online when it fills.
-- `/vote` with clickable links, `/votetop`, a join reminder, and placeholders.
+  They can count down first, wait for enough players, and pay voters who are offline.
+- `/vote` with clickable links or a menu, and a timer per site that shows when it can be voted on
+  again. Reminders on join, and repeated ones if you want them.
+- **Weekly and monthly top voters**, with rewards that are paid by themselves.
+- **Bedrock players** are found when they leave out the prefix Floodgate gives them.
+- **Several servers, one set of votes**, if you want: keep them in MySQL or MariaDB instead of a file.
+- Staff commands, placeholders, and events for other plugins.
 
 ## EcoBattlepass and the rest of the eco suite
 
@@ -64,9 +70,67 @@ commands that pay later and `party.global-commands` are not reported. Without Ec
 4. Put your real links under `links.sites` and your rewards under `rewards`.
 5. Test without a vote site: `/royalvotes fakevote <player>`. It takes the same path as a real
    vote — queue, rewards, vote event and all.
+6. `/royalvotes test` sends a vote to the listener from this server. If that arrives and a vote site's
+   does not, the port is not open. `/royalvotes key` and `/royalvotes token` show what to enter on a site.
 
 If a site's test vote does not arrive, set `settings.debug: true`; every rejected connection is
 logged with the reason (wrong key, wrong token, unknown service).
+
+## Site timers, the menu and reminders
+
+Give a site in `links.sites` the `service` name it sends with its votes, and RoyalVotes knows when each
+player can vote there again:
+
+```yaml
+links:
+  sites:
+    - name: "Planet Minecraft"
+      url: "https://www.planetminecraft.com/server/yours/vote/"
+      service: "PlanetMinecraft.com"
+      cooldown: 24h                       # 24h when left out
+    - name: "A site that resets at midnight"
+      url: "https://example.com/vote"
+      service: "Example.com"
+      resets-at: "00:00 America/New_York"
+```
+
+To see the name a site sends, turn on `settings.debug` and vote once. Sites without a `service` are still
+listed, without a timer.
+
+- `%status%` in `links.line` shows the timer in the chat list. A `config.yml` from an older version does not
+  have it there yet.
+- `links.menu.enabled: true` opens a menu for `/vote` instead of the list.
+- `reminder.repeat-minutes` reminds online players again whenever a site is ready.
+
+## Weekly and monthly top voters
+
+`/votetop week` and `/votetop month` are counted from the first vote after installing this version. Weeks start
+on Monday, and both follow `settings.timezone`. Add rewards by place, and the winners get them when the week or
+month ends, or when they next join:
+
+```yaml
+leaderboards:
+  week:
+    rewards:
+      1:
+        commands:
+          - "give %player% diamond_block 3"
+        messages:
+          - "&aYou were the top voter of the week with %votes% votes!"
+    broadcast:
+      - "&aTop voter of the week: %player_1% with %votes_1% votes!"
+```
+
+Players with equally many votes are ranked by who got there first. A vote counts when it is paid out, so one
+that waited for its player counts in the week they join. If the server is off when a week ends, the rewards
+follow at the next start.
+
+## Bedrock players
+
+A Bedrock player types `Steve` on a vote site, while Floodgate calls them `.Steve` on your server.
+`settings.bedrock-prefix: auto` takes the prefix from Floodgate and gives the vote to `.Steve`. If Floodgate runs
+only on your proxy, set the prefix yourself: `bedrock-prefix: "."`. A name that a Java player on your server has
+always goes to the Java player, so a Bedrock player who shares it has to vote with the prefix.
 
 ## Securing the listener
 
@@ -108,8 +172,39 @@ The vote port is reachable by anyone who can reach your server, so:
   `listener.v1-enabled: false`: anyone who has your v1 public key can send votes. With a token per
   site, `listener.require-site-token: true` also switches off the shared `default` token.
 
+## Sharing votes between servers
+
+By default everything is kept in `data.yml`, for one server. With `storage.type: MYSQL` (or `MARIADB`)
+all servers that use the same database share the votes, streaks, queue, party counter and
+leaderboards. A vote is paid once, on the server its player is on, or on the first one they join.
+
+1. Create an empty database, and a user who may create tables in it.
+2. Put RoyalVotes on every server, with the same `rewards`, `streaks`, `milestones`, `party`,
+   `leaderboards` and `settings` in each `config.yml`, and fill in `storage`.
+3. Point your vote sites at one server. Set `listener.enabled: false` on the others.
+4. On a lobby, or anywhere rewards should not be handed out, set `storage.pay-here: false`.
+5. Restart the servers. `storage` is only read at startup.
+6. To keep the votes you already have, run `/royalvotes import` on each server that has a `data.yml`.
+   Totals are added together, the longest best streak wins, and the file is renamed so that it
+   cannot be added twice. The party counter is not taken over. With thousands of players this can
+   take a minute, so do it at a quiet time.
+
+A vote party starts on all servers at once and pays each player once; `party.min-online` counts the
+players of all servers. Players on a server with `pay-here: false` get the reward when they go to
+another one. The `global-commands` of a party run on every server, so leave them out of all but one
+if they do something for the whole network.
+
+If the database cannot be reached at startup, the plugin disables itself with a message. If it goes
+away later, new votes are kept in `unsent-votes.yml` and stored when it is back; nothing is paid in
+the meantime. The servers' clocks should be right, as they decide which day a vote belongs to.
+
 ## Your files are not overwritten
 
+- New settings are added to `config.yml` at startup after an update, with their comments. Your own lines are not
+  changed, no rewards are added, and the file from before is kept as
+  `config.yml.bak-<date>`. Settings that would change how votes are handled are not added:
+  `listener.replay-no-timestamp-cooldown-minutes`, `listener.max-connections-per-ip-per-minute`,
+  `party.announce-message` and `party.broadcast`.
 - A syntax error in `config.yml` (a tab, a bad indent) never costs you the file. `/royalvotes reload`
   reports the line and keeps running on the settings it had; at startup the plugin stops with a
   message instead of starting on empty settings. Fix the line, then reload (or restart, if the
@@ -123,13 +218,18 @@ The vote port is reachable by anyone who can reach your server, so:
 
 | Command | Permission | |
 | --- | --- | --- |
-| `/vote` | — | Vote links. |
-| `/votetop [page]` | — | Most votes. |
+| `/vote [links]` | — | The vote menu if it is on, or the links. |
+| `/votetop [all\|month\|week] [page]` | — | Most votes. |
 | `/royalvotes reload` | `royalvotes.admin` | Reload config and restart the listener. |
 | `/royalvotes status` | `royalvotes.admin` | Listener, libreforge hook and party state. |
 | `/royalvotes fakevote <player> [service]` | `royalvotes.admin` | Send a test vote. |
 | `/royalvotes stats <player>` | `royalvotes.admin` | A player's totals and queued votes. |
 | `/royalvotes party <start\|set <n>>` | `royalvotes.admin` | Start a party or set the counter. |
+| `/royalvotes <set\|add\|remove> <player> <what> <number>` | `royalvotes.admin` | Change `total`, `streak`, `best-streak`, `week` or `month`. Pays no rewards; to replace a lost vote, use `fakevote`. |
+| `/royalvotes queue <player> [clear]` | `royalvotes.admin` | Show or drop the votes waiting for a player. |
+| `/royalvotes key`, `/royalvotes token` | `royalvotes.admin` | What to enter on a vote site. Click to copy. |
+| `/royalvotes import` | `royalvotes.admin` | Add this server's `data.yml` to the shared database. |
+| `/royalvotes test` | `royalvotes.admin` | Send a test vote to the listener. It is not counted. |
 
 All command output, including the admin commands, is under `messages:` in `config.yml`. A message
 missing from your `config.yml` uses the plugin's built-in default; set one to `""` to silence it.
@@ -139,13 +239,36 @@ missing from your `config.yml` uses the plugin's built-in default; set one to `"
 `%royalvotes_total%` · `%royalvotes_streak%` · `%royalvotes_best_streak%` ·
 `%royalvotes_voted_today%` · `%royalvotes_pending%` · `%royalvotes_party_current%` ·
 `%royalvotes_party_required%` · `%royalvotes_party_remaining%` · `%royalvotes_top_name_<n>%` ·
-`%royalvotes_top_votes_<n>%`
+`%royalvotes_top_votes_<n>%` · `%royalvotes_party_waiting%`
+
+This week and this month: `%royalvotes_week%` · `%royalvotes_month%` · `%royalvotes_top_week_name_<n>%` ·
+`%royalvotes_top_week_votes_<n>%` · `%royalvotes_top_month_name_<n>%` · `%royalvotes_top_month_votes_<n>%`
+
+Sites with a `service`: `%royalvotes_can_vote%` · `%royalvotes_sites_ready%` · `%royalvotes_sites_total%` ·
+`%royalvotes_next%` (time until the first site is ready, or "now") · `%royalvotes_next_<site>%`, where `<site>` is
+its service name or its position in the list, from 1
 
 ## For developers
 
 Listen for `com.vexsoftware.votifier.model.VotifierEvent` exactly as you would with Votifier. It
 is fired on the main thread and only while the voter is online. The `com.vexsoftware` classes in
 this jar are an independent implementation of that public surface, provided for compatibility.
+
+RoyalVotes has events of its own in `com.mystipixel.royalvotes.api.event`, all on the main thread:
+
+- `RoyalVoteEvent`: a vote was counted and is about to be rewarded. Has the service, total and streak. Cancel it
+  to withhold the rewards, or change how often the vote reward is given:
+
+  ```java
+  @EventHandler
+  public void onVote(RoyalVoteEvent event) {
+      event.setRewardMultiplier(event.getRewardMultiplier() * 2);
+  }
+  ```
+- `VoteStreakEvent`: the first vote of a player's day moved their streak.
+- `VotePartyEvent`: a vote party starts.
+
+Add `RoyalVotes` to your plugin's `softdepend` and only register the listener when it is installed.
 
 ## Building
 

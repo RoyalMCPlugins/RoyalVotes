@@ -52,4 +52,11 @@ class ConfigFilesTest {
     void anEmptyFileIsNotAProblem() throws Exception {
         assertEquals(Optional.empty(), ConfigFiles.problem(write("")));
     }
+
+    @Test
+    void theTokenIsWrittenWithoutTouchingTheRestOfTheFile() {
+        String config = "# mine\nother:\n  default: \"\"\nlistener:\n  tokens:\n    default: ''  # shared\nlist: [1,   2]\n";
+        assertEquals(config.replace("''", "\"abc\""), ConfigFiles.withDefaultToken(config, "abc").orElseThrow());
+        assertTrue(ConfigFiles.withDefaultToken("listener:\n  enabled: true\n", "abc").isEmpty());
+    }
 }

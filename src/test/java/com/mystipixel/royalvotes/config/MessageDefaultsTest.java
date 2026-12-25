@@ -104,7 +104,7 @@ class MessageDefaultsTest {
         YamlConfiguration shipped = load();
         String label = "rv";
         assertEquals("&cUsage: /" + label + " <" + String.join("|", List.of("reload", "status", "fakevote",
-                "stats", "party")) + ">", render(shipped, "admin.usage", "label", label));
+                "stats", "party", "set", "add", "remove", "queue", "key", "token", "test", "import")) + ">", render(shipped, "admin.usage", "label", label));
         String listener = render(shipped, "admin.listener.v1-and-v2", "host", "0.0.0.0", "port", "8192");
         assertEquals("0.0.0.0" + ":" + 8192 + " (v2 tokens" + " + v1 RSA" + ")", listener);
         assertEquals("0.0.0.0:8192 (v2 tokens)", render(shipped, "admin.listener.v2-only", "host", "0.0.0.0",

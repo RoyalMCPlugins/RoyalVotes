@@ -1,6 +1,5 @@
 package com.mystipixel.royalvotes;
 
-import com.mystipixel.royalvotes.util.Text;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -25,6 +24,7 @@ public final class JoinListener implements Listener {
         // before the replayed VotifierEvent asks them to add progress to it.
         long delay = Math.max(1, plugin.getConfig().getLong("offline.join-delay-ticks", 60));
         plugin.votes().joinDelayStarted(uuid);
+        plugin.votes().seen(event.getPlayer().getName());
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
             plugin.votes().joinDelayOver(uuid);
             Player player = Bukkit.getPlayer(uuid);
@@ -35,13 +35,7 @@ public final class JoinListener implements Listener {
             // then the stats still say the player has not voted today.
             boolean aboutToBePaid = plugin.votes().queuedToday(player.getName());
             plugin.votes().deliverQueued(player);
-
-            if (plugin.getConfig().getBoolean("reminder.enabled", true) && !aboutToBePaid
-                    && !plugin.votes().votedToday(plugin.store().peek(uuid))) {
-                for (String line : plugin.getConfig().getStringList("reminder.messages")) {
-                    player.sendMessage(Text.chat(line));
-                }
-            }
+            plugin.reminders().joined(player, aboutToBePaid);
         }, delay);
     }
 }
