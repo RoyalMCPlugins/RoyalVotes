@@ -8,11 +8,13 @@ import com.mystipixel.royalvotes.data.PaidVote;
 import com.mystipixel.royalvotes.data.PendingVote;
 import com.mystipixel.royalvotes.data.Period;
 import com.mystipixel.royalvotes.data.PlayerStats;
+import com.mystipixel.royalvotes.data.StatsEdit;
 import com.mystipixel.royalvotes.data.Prize;
 import com.mystipixel.royalvotes.data.VoteRules;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.BedrockNames;
 import com.mystipixel.royalvotes.hook.RewardCoins;
+import com.mystipixel.royalvotes.network.Network;
 import com.mystipixel.royalvotes.party.VoteParty;
 import com.mystipixel.royalvotes.reward.Reward;
 import com.mystipixel.royalvotes.reward.Thresholds;
@@ -30,6 +32,7 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -41,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -61,6 +65,8 @@ public final class VoteService {
     private final RewardCoins coins;
     private final VoteParty party;
     private final Leaderboards boards;
+    // null while votes are kept in data.yml
+    private Network network;
 
     private VoteRules rules = new VoteRules(ZoneId.systemDefault(), 0);
     private String bedrockSetting = BedrockNames.AUTO;
@@ -159,6 +165,8 @@ public final class VoteService {
         DELIVERED,
         /** stored until the player joins */
         QUEUED,
+        /** handed to the database, for the server the player is on */
+        SHARED,
         /** ignored: the player already has offline.max-per-player votes waiting */
         QUEUE_FULL,
         /** ignored: not a name a Java or Bedrock player can have */
@@ -185,7 +193,8 @@ public final class VoteService {
 
     private Received receive(Vote vote, Executor payouts) {
         String voted = vote.getUsername() == null ? "" : vote.getUsername().trim();
-        String username = bedrock.resolve(voted, this::isKnown);
+        // on a network the name stays as it was typed: only the database knows who has been on the other servers
+        String username = bedrock.resolve(voted, network == null ? this::isKnown : name -> true);
         if (!bedrock.valid(username)) {
             plugin.getLogger().warning("Ignored a vote from " + sanitiseService(vote.getServiceName())
                     + " for an impossible username (" + voted.length() + " characters).");
@@ -196,10 +205,15 @@ public final class VoteService {
             plugin.getLogger().info("Vote: " + username + " via " + service);
         }
 
-        party.count(username, payouts);
-
         PendingVote pending = new PendingVote(service, username,
                 vote.getAddress() == null ? "" : vote.getAddress(), System.currentTimeMillis());
+        if (network != null) {
+            network.submit(pending);
+            return Received.SHARED;
+        }
+
+        party.count(username, payouts);
+
         Player player = Bukkit.getPlayerExact(username);
         // A player still inside the join delay is treated as offline: the plugins the delay waits for
         // may not have their data loaded yet. The join task pays the vote with the rest of the queue.
@@ -223,8 +237,18 @@ public final class VoteService {
         return Received.QUEUED;
     }
 
+    /** A player has joined. */
+    public void seen(String name) {
+        if (network != null) {
+            network.seen(name);
+        }
+    }
+
     // whether somebody of exactly this name has been on this server
     private boolean isKnown(String username) {
+        if (network != null && network.isTaken(username)) {
+            return true;
+        }
         if (Bukkit.getPlayerExact(username) != null || store.findByName(username) != null) {
             return true;
         }
@@ -243,9 +267,14 @@ public final class VoteService {
      * they typed on the vote site, unless it belongs to a Java player.
      */
     public List<String> queueNames(String player) {
+        return namesOf(player, network != null ? network.waitingNames() : store.queuedNames());
+    }
+
+    /** The player's own name, and those of the lowercase names in {@code waiting} that are also theirs. */
+    public List<String> namesOf(String player, Collection<String> waiting) {
         List<String> names = new ArrayList<>();
         names.add(player);
-        for (String queued : store.queuedNames()) {
+        for (String queued : bedrock.candidates(player, waiting)) {
             if (!queued.equalsIgnoreCase(player) && isNameOf(queued, player)) {
                 names.add(queued);
             }
@@ -253,22 +282,35 @@ public final class VoteService {
         return names;
     }
 
-    /** Votes waiting for a player, under any of {@link #queueNames}. */
-    public List<PendingVote> queued(String player) {
+    /** The votes waiting for a player, under any of {@link #queueNames}; null when the database failed. */
+    public void queued(String player, Consumer<List<PendingVote>> done) {
+        if (network != null) {
+            network.queued(queueNames(player), done);
+        } else {
+            done.accept(queued(player));
+        }
+    }
+
+    private List<PendingVote> queued(String player) {
         return queueNames(player).stream().flatMap(name -> store.queued(name).stream())
                 .sorted(Comparator.comparingLong(PendingVote::receivedAt)).toList();
     }
 
     /** How many votes are waiting for a player. Any thread. */
     public int queuedCount(String player) {
-        return queueNames(player).stream().mapToInt(store::pendingCount).sum();
+        return queueNames(player).stream().mapToInt(name -> network != null ? network.waitingCount(name)
+                : store.pendingCount(name)).sum();
     }
 
-    /** Drop the votes waiting for a player. Returns how many there were. */
-    public int clearQueued(String player) {
+    /** Drop the votes waiting for a player, and say how many there were; null when the database failed. */
+    public void clearQueued(String player, Consumer<Integer> done) {
+        if (network != null) {
+            network.clearQueued(queueNames(player), done);
+            return;
+        }
         int cleared = queueNames(player).stream().mapToInt(name -> store.drain(name).size()).sum();
         store.saveIfDirty(true);
-        return cleared;
+        done.accept(cleared);
     }
 
     /** From join until {@link #joinDelayOver}: votes that arrive in between wait for the join task. */
@@ -288,6 +330,10 @@ public final class VoteService {
     /** Whether a vote received today is waiting in the player's queue, i.e. is about to be paid. */
     public boolean queuedToday(String username) {
         long today = today();
+        if (network != null) {
+            return queueNames(username).stream()
+                    .anyMatch(name -> rules.dayOf(network.newestWaiting(name)).toEpochDay() == today);
+        }
         for (PendingVote vote : queued(username)) {
             if (rules.dayOf(vote.receivedAt()).toEpochDay() == today) {
                 return true;
@@ -303,6 +349,10 @@ public final class VoteService {
      * in the queue.
      */
     public void deliverQueued(Player player) {
+        if (network != null) {
+            network.claim(player, true);
+            return;
+        }
         UUID uuid = player.getUniqueId();
         List<String> names = queueNames(player.getName());
         List<PendingVote> votes = names.stream().flatMap(name -> store.drain(name).stream())
@@ -372,12 +422,46 @@ public final class VoteService {
                 savePayout(player);
             }
         }
-        if (delivered > 0) {
-            String message = plugin.message("queued-delivered", "amount", String.valueOf(delivered));
-            if (!message.isEmpty()) {
-                player.sendMessage(Text.chat(message));
-            }
+        tellDelivered(player, delivered);
+    }
+
+    private void tellDelivered(Player player, int votes) {
+        String message = votes == 0 ? "" : plugin.message("queued-delivered", "amount", String.valueOf(votes));
+        if (!message.isEmpty()) {
+            player.sendMessage(Text.chat(message));
         }
+    }
+
+    /** Pay votes and prizes that the database has already counted and handed to this server. */
+    public void payClaim(Player player, List<PaidVote> votes, List<Prize> prizes, boolean queued) {
+        try {
+            votes.forEach(vote -> pay(player, vote, queued));
+            prizes.forEach(prize -> payPrize(player, prize));
+        } finally {
+            savePayout(player);
+        }
+        if (queued) {
+            tellDelivered(player, votes.size());
+        }
+    }
+
+    /**
+     * Change a player's numbers by hand.
+     *
+     * @param done gets the numbers afterwards, or null when the database failed
+     */
+    public void edit(UUID uuid, String name, StatsEdit edit, Consumer<PlayerStats> done) {
+        if (network != null) {
+            network.edit(uuid, name, edit, done);
+            return;
+        }
+        // a week or month that has just ended must be closed before its votes are changed
+        closeFinishedPeriods();
+        PlayerStats stats = store.stats(uuid, name);
+        edit.apply(stats, store::period);
+        store.markDirty();
+        store.saveIfDirty(true);
+        done.accept(stats);
     }
 
     private void payPrize(Player player, Prize prize) {
@@ -511,7 +595,8 @@ public final class VoteService {
 
     /** Every few seconds, and before a vote is counted: pay the winners of a week or month that is over. */
     public void closeFinishedPeriods() {
-        if (boards.closeFinished(rules)) {
+        // on a network whichever server notices first does this
+        if (network == null && boards.closeFinished(rules)) {
             // on the next tick, because this may run in the middle of paying a vote
             nextTick(() -> {
                 for (Player player : List.copyOf(Bukkit.getOnlinePlayers())) {
@@ -525,15 +610,60 @@ public final class VoteService {
 
     /** Once a second. */
     public void tickParty() {
-        party.tick();
+        if (network != null) {
+            network.tick();
+        } else {
+            party.tick();
+        }
     }
 
     /** For {@code /royalvotes party start}; on the next tick for the reason in {@link #receiveFromCommand}. */
     public void startPartyFromCommand() {
-        party.startFromCommand(this::nextTick);
+        if (network != null) {
+            network.startParty();
+        } else {
+            party.startFromCommand(this::nextTick);
+        }
+    }
+
+    public void setPartyCount(int count) {
+        if (network != null) {
+            network.setPartyCount(count);
+        } else {
+            store.partyCount(count);
+        }
+    }
+
+    /** Share votes through a database from now on. */
+    public void join(Network network) {
+        this.network = network;
+    }
+
+    public VoteParty party() {
+        return party;
+    }
+
+    public Leaderboards boards() {
+        return boards;
+    }
+
+    public VoteRules rules() {
+        return rules;
+    }
+
+    public long expireMillis() {
+        return expireMillis;
+    }
+
+    /** The week or month of today. */
+    public long currentKey(Period period) {
+        return period.keyOf(rules.dayOf(System.currentTimeMillis()));
     }
 
     public void expireQueue() {
+        if (network != null) {
+            return;
+        }
         int removed = store.expire(System.currentTimeMillis() - expireMillis);
         if (removed > 0 && plugin.debug()) {
             plugin.getLogger().info("Expired " + removed + " queued vote(s).");

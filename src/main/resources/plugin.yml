@@ -19,7 +19,7 @@ commands:
     usage: /votetop [all|month|week] [page]
   royalvotes:
     description: RoyalVotes admin tools.
-    usage: /royalvotes <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test>
+    usage: /royalvotes <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test|import>
     aliases: [rv]
     permission: royalvotes.admin
 permissions:

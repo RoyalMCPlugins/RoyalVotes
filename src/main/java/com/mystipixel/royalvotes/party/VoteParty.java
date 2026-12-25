@@ -86,7 +86,7 @@ public final class VoteParty {
             return;
         }
         if (rewardOfflineVoters) {
-            store.addPartyVoter(voter, Math.max(MAX_VOTERS, 2 * required));
+            store.addPartyVoter(voter, maxVoters());
         }
         int count = store.partyCount() + 1;
         if (count >= required && !store.partyPending()) {
@@ -95,11 +95,22 @@ public final class VoteParty {
             return;
         }
         store.partyCount(count);
-        int remaining = required - count;
-        if (announceAt.contains(remaining) && !announce.isEmpty()) {
-            Bukkit.broadcast(Text.chat(announce
-                    .replace("%remaining%", String.valueOf(remaining))
-                    .replace("%required%", String.valueOf(required))));
+        announceProgress(count - 1, count);
+    }
+
+    /** Announce how many votes are left, if the counter came past a number that is announced. */
+    public void announceProgress(int before, int count) {
+        if (!enabled || announce.isEmpty()) {
+            return;
+        }
+        for (int now = Math.min(count, required - 1); now > before; now--) {
+            int remaining = required - now;
+            if (announceAt.contains(remaining)) {
+                Bukkit.broadcast(Text.chat(announce
+                        .replace("%remaining%", String.valueOf(remaining))
+                        .replace("%required%", String.valueOf(required))));
+                return;
+            }
         }
     }
 
@@ -127,8 +138,8 @@ public final class VoteParty {
         countdown--;
         if (countdown <= 0) {
             start();
-        } else if (countdownAt.contains(countdown)) {
-            announceCountdown();
+        } else {
+            announceCountdown(countdown, false);
         }
     }
 
@@ -141,10 +152,8 @@ public final class VoteParty {
     private void advance(Executor payouts) {
         int online = (int) Bukkit.getOnlinePlayers().stream().filter(plugin.votes()::isReady).count();
         if (online < Math.max(minOnline, leftOver ? 1 : 0)) {
-            if (!saidWaiting && !waitingMessage.isEmpty() && online > 0) {
-                Bukkit.broadcast(Text.chat(waitingMessage
-                        .replace("%needed%", String.valueOf(minOnline))
-                        .replace("%online%", String.valueOf(online))));
+            if (!saidWaiting && online > 0) {
+                announceWaiting(online);
             }
             saidWaiting |= online > 0;
         } else if (countdownSeconds > 0) {
@@ -156,12 +165,21 @@ public final class VoteParty {
 
     private void beginCountdown() {
         countdown = countdownSeconds;
-        announceCountdown();
+        announceCountdown(countdown, true);
     }
 
-    private void announceCountdown() {
-        if (!countdownMessage.isEmpty()) {
-            Bukkit.broadcast(Text.chat(countdownMessage.replace("%seconds%", String.valueOf(countdown))));
+    /** @param first whether the countdown begins with this, which is always announced */
+    public void announceCountdown(int seconds, boolean first) {
+        if (!countdownMessage.isEmpty() && (first || countdownAt.contains(seconds))) {
+            Bukkit.broadcast(Text.chat(countdownMessage.replace("%seconds%", String.valueOf(seconds))));
+        }
+    }
+
+    public void announceWaiting(int online) {
+        if (!waitingMessage.isEmpty()) {
+            Bukkit.broadcast(Text.chat(waitingMessage
+                    .replace("%needed%", String.valueOf(minOnline))
+                    .replace("%online%", String.valueOf(online))));
         }
     }
 
@@ -180,16 +198,21 @@ public final class VoteParty {
         // before anything is paid, so a crash cannot hold the same party again
         store.saveIfDirty(true);
 
-        if (!broadcast.isEmpty()) {
-            Bukkit.broadcast(Text.chat(broadcast));
-        }
-        Bukkit.getPluginManager().callEvent(new VotePartyEvent(players));
-        globalCommands.forEach(ConsoleCommands::run);
+        begin(players);
         for (Player online : players) {
             if (plugin.votes().isReady(online)) {
                 reward(online);
             }
         }
+    }
+
+    /** Everything about a party on this server except the players' rewards. */
+    public void begin(List<Player> players) {
+        if (!broadcast.isEmpty()) {
+            Bukkit.broadcast(Text.chat(broadcast));
+        }
+        Bukkit.getPluginManager().callEvent(new VotePartyEvent(players));
+        globalCommands.forEach(ConsoleCommands::run);
     }
 
     // offline voters, and players who joined a moment ago, whose data other plugins may still be loading
@@ -227,5 +250,26 @@ public final class VoteParty {
 
     public int required() {
         return required;
+    }
+
+    public int minOnline() {
+        return minOnline;
+    }
+
+    public long countdownMillis() {
+        return countdownSeconds * 1000L;
+    }
+
+    public boolean rewardsOfflineVoters() {
+        return rewardOfflineVoters && !playerReward.isEmpty();
+    }
+
+    public boolean hasReward() {
+        return !playerReward.isEmpty();
+    }
+
+    /** How many names to remember per party. */
+    public int maxVoters() {
+        return Math.max(MAX_VOTERS, 2 * required);
     }
 }

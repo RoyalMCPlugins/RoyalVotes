@@ -1,5 +1,6 @@
 package com.mystipixel.royalvotes;
 
+import com.mystipixel.royalcommon.util.Startup;
 import com.mystipixel.royalvotes.command.RoyalVotesCommand;
 import com.mystipixel.royalvotes.command.VoteCommand;
 import com.mystipixel.royalvotes.config.ConfigFiles;
@@ -12,6 +13,7 @@ import com.mystipixel.royalvotes.net.ReplayGuard;
 import com.mystipixel.royalvotes.net.RsaKeys;
 import com.mystipixel.royalvotes.net.SelfTest;
 import com.mystipixel.royalvotes.net.VoteServer;
+import com.mystipixel.royalvotes.network.Network;
 import com.mystipixel.royalvotes.site.Reminders;
 import com.mystipixel.royalvotes.site.VoteMenu;
 import com.mystipixel.royalvotes.site.VoteSites;
@@ -37,6 +39,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.math.BigInteger;
 import java.security.KeyPair;
 import java.security.SecureRandom;
+import java.sql.SQLException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -65,6 +68,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
     private VoteService votes;
     private VoteServer server;
     private VoteSites sites = VoteSites.load(List.of(), ZoneId.systemDefault(), UnaryOperator.identity(), warning -> { });
+    private Network network;
     private VoteMenu menu;
     private Reminders reminders;
     private VoteCommand voteCommand;
@@ -108,8 +112,16 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             return;
         }
 
+        String storage = getConfig().getString("storage.type", "FILE").trim();
+        boolean shared = !storage.equalsIgnoreCase("file");
+        if (shared && !storage.equalsIgnoreCase("mysql") && !storage.equalsIgnoreCase("mariadb")) {
+            getLogger().severe("storage.type '" + storage + "' in config.yml is not FILE or MYSQL. RoyalVotes is not"
+                    + " starting, so that votes do not end up in the wrong place. Fix it and restart.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         this.store = new VoteStore(this);
-        if (store.load() == VoteStore.Loaded.UNREADABLE) {
+        if (!shared && store.load() == VoteStore.Loaded.UNREADABLE) {
             // the store has said why; running on would pay first-vote and milestone rewards again
             getLogger().severe("Disabling RoyalVotes until data.yml is repaired.");
             getServer().getPluginManager().disablePlugin(this);
@@ -119,6 +131,20 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         this.menu = new VoteMenu(this);
         this.reminders = new Reminders(this);
         applyConfig();
+        if (shared) {
+            try {
+                network = Network.open(this, votes, store);
+            } catch (SQLException | RuntimeException failed) {
+                Startup.fail(this, "Could not open the vote database", failed);
+                return;
+            }
+            network.reload(getConfig());
+            votes.join(network);
+            if (new File(getDataFolder(), VoteStore.FILE).isFile()) {
+                getLogger().info("This server still has a data.yml from before it used the database. Its votes are"
+                        + " not used; \"/royalvotes import\" adds them to the database.");
+            }
+        }
 
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getPluginManager().registerEvents(menu, this);
@@ -195,6 +221,10 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         saveReplays(false);
         if (votes != null) {
             votes.requeueInFlight();
+        }
+        if (network != null) {
+            network.close();
+            network = null;
         }
         if (store != null) {
             store.close();
@@ -310,6 +340,9 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         sites = VoteSites.load(getConfig().getMapList("links.sites"), votes.zone(), VoteService::sanitiseService,
                 getLogger()::warning);
         menu.reload(getConfig());
+        if (network != null) {
+            network.reload(getConfig());
+        }
         reminders.reload(getConfig());
     }
 
@@ -539,6 +572,23 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 Bukkit.getScheduler().runTask(this, () -> done.accept(results));
             }
         });
+    }
+
+    /** For {@code /royalvotes import}. {@code notShared} runs instead when votes are kept in data.yml. */
+    public void importData(Consumer<Network.Imported> done, Runnable notShared) {
+        if (network == null) {
+            notShared.run();
+        } else {
+            network.importFile(done);
+        }
+    }
+
+    public String storageSummary() {
+        if (network == null) {
+            return message("admin.storage.file");
+        }
+        return network.isFailing() ? message("admin.storage.failing", "unsent", String.valueOf(network.unsentCount()))
+                : message("admin.storage.database");
     }
 
     /** The v1 key as vote sites want it pasted, or null when v1 is off. */
