@@ -12,6 +12,12 @@ settings:
   # Decides when a "day" starts for streaks and the join reminder, e.g.
   # America/Chicago. Blank uses the server's own timezone.
   timezone: ""
+  # What Bedrock names start with on this server. A Bedrock player types "Steve" on
+  # a vote site and is ".Steve" here; with the prefix known, the vote finds them. A
+  # name that a Java player here has always goes to the Java player.
+  # auto asks Floodgate, if it is installed on this server. When Floodgate runs only
+  # on your proxy, write the prefix: ".". Blank turns this off.
+  bedrock-prefix: auto
 
 # Where vote sites connect. The port must be open in your firewall / forwarded by
 # your host, and is what you enter on each vote site along with your server IP.
@@ -158,6 +164,30 @@ milestones:
       - "give %player% netherite_ingot 2"
     broadcast: "&a&lVOTE &8» &f%player% &7has voted &f%total% &7times!"
 
+# The most votes this week and this month: /votetop week and /votetop month. A week
+# starts on Monday, and both follow settings.timezone. When one ends, its winners get
+# their reward, straight away or the next time they join, and counting starts again.
+# A vote counts when it is paid out, so one cast while offline counts on joining.
+leaderboards:
+  week:
+    # Keyed by place. Same keys as every reward; placeholders: %player% %place%
+    # %votes% %period% (the Monday, or the month). Empty gives nothing.
+    rewards: {}
+    #  1:
+    #    commands:
+    #      - "give %player% diamond_block 3"
+    #    messages:
+    #      - "&a&lVOTE &8» &7You were the top voter of the week with &f%votes% &7votes!"
+    #  2:
+    #    commands:
+    #      - "give %player% diamond_block 1"
+    # Sent to everyone when the week ends. %player_1% %votes_1% %player_2% ... %period%
+    broadcast: []
+    #  - "&a&lVOTE &8» &7Top voter of the week: &f%player_1% &7with &f%votes_1% &7votes!"
+  month:
+    rewards: {}
+    broadcast: []
+
 # A server-wide counter. Every vote counts, including votes for offline players;
 # when it reaches "required" everyone online is rewarded and it starts again.
 party:
@@ -167,6 +197,18 @@ party:
   announce-remaining: [25, 10, 5, 1]
   announce-message: "&d&lVOTE PARTY &8» &f%remaining% &7more votes until a vote party! &e/vote"
   broadcast: "&d&lVOTE PARTY &8» &7The vote party has started: rewards for everyone online!"
+  # Wait until this many players are online before the party starts. Votes keep
+  # counting meanwhile, towards the next party. 0 does not wait.
+  min-online: 0
+  waiting-message: "&d&lVOTE PARTY &8» &7The vote party starts when &f%needed% &7players are online! &8(&f%online%&8)"
+  # Count down before the party starts, so that players can join. 0 starts it at once.
+  countdown-seconds: 0
+  # Seconds left at which the message is sent, besides once at the start.
+  countdown-announce: [60, 30, 10, 5, 4, 3, 2, 1]
+  countdown-message: "&d&lVOTE PARTY &8» &7The vote party starts in &f%seconds% &7seconds!"
+  # Players who voted towards this party but are offline when it starts get the
+  # player-reward when they next join, within offline.expire-days.
+  reward-offline-voters: false
   # Run once, from the console.
   global-commands: []
   # Given to each online player. Only %player% and PlaceholderAPI apply here.
@@ -179,8 +221,16 @@ party:
 # Shown on join (after join-delay-ticks) to players who have not voted today.
 reminder:
   enabled: true
+  # Remind players again every this many minutes while they are online and can vote.
+  # Best with a "service" on your links.sites, since the plugin then knows which
+  # sites are ready; without one it only looks whether they voted today. 0 is off.
+  repeat-minutes: 0
   messages:
     - "&a&lVOTE &8» &7You have not voted today. &e/vote &7for rewards!"
+  # For the repeated reminder, when sites have a "service". %sites% and %sites_ready%
+  # are the names and the number of the sites the player can vote on now.
+  repeat-messages:
+    - "&a&lVOTE &8» &7You can vote on &f%sites%&7. &e/vote &7for rewards!"
 
 # /vote. Lines with an http(s) url are clickable.
 # Header and footer placeholders: %total% %streak% %party_current% %party_required%
@@ -188,7 +238,21 @@ links:
   header:
     - ""
     - "&a&lVote for the server &8- &7click a site:"
-  line: "  &8» &e%name%"
+  # %name% %url% %status%: ready, or how long until the site takes the next vote.
+  # Only sites with a "service" have a status.
+  line: "  &8» &e%name% %status%"
+  # Besides name and url, a site can have:
+  #   service: the name the site sends with its votes, which starts its timer. Turn on
+  #     debug and vote once to see it.
+  #   cooldown: how long until the site takes another vote. 24h when left out.
+  #   resets-at: for a site that opens for everyone at a fixed time instead, e.g.
+  #     "00:00 America/New_York". Keep the quotes.
+  #   icon, slot: the item and slot in the menu below.
+  # For example:
+  #  - name: "Planet Minecraft"
+  #    url: "https://www.planetminecraft.com/server/yours/vote/"
+  #    service: "PlanetMinecraft.com"
+  #    cooldown: 24h
   sites:
     - name: "Example Site 1"
       url: "https://example.com/vote1"
@@ -197,17 +261,63 @@ links:
   footer:
     - "  &7Your votes: &f%total%  &7Streak: &f%streak%  &7Party: &f%party_current%&7/&f%party_required%"
     - ""
+  # A menu for /vote, with an item per site that counts down until it is ready.
+  # Clicking a site sends its link to the chat. "/vote links" still shows the list.
+  menu:
+    enabled: false
+    title: "Vote for the server"
+    # 1 to 6
+    rows: 3
+    # Placeholders for sites: %name% %url% %time%
+    ready:
+      icon: LIME_DYE
+      name: "&a&l%name%"
+      lore:
+        - "&7You can vote here now."
+        - "&eClick for the link."
+    waiting:
+      icon: GRAY_DYE
+      name: "&c&l%name%"
+      lore:
+        - "&7Ready again in &f%time%&7."
+    # Sites without a "service".
+    no-timer:
+      icon: PAPER
+      name: "&e&l%name%"
+      lore:
+        - "&eClick for the link."
+    # Placeholders: %name% (the player) and those of the header. slot -1 hides it.
+    info:
+      slot: 4
+      icon: BOOK
+      name: "&a&lYour votes"
+      lore:
+        - "&7Votes: &f%total%"
+        - "&7Streak: &f%streak%"
+        - "&7Vote party: &f%party_current%&7/&f%party_required%"
 
 # Blank a message to silence it.
 messages:
   queued-delivered: "&a&lVOTE &8» &7You received rewards for &f%amount% &7vote(s) cast while you were away."
+  # Sent before the reward of a vote party that started while the player was offline.
+  party-missed: "&d&lVOTE PARTY &8» &7A vote party you voted for started while you were away."
+  # %status% in links.line
+  site:
+    ready: "&a(ready)"
+    waiting: "&8(&7in %time%&8)"
+    # In placeholders such as %royalvotes_next%
+    now: "now"
+  menu:
+    link: "&a&lVOTE &8» &7Vote on &e%name%&7: &f%url%"
+  top-header-week: "&a&lTop voters this week &8(&7page %page%/%pages%&8)"
+  top-header-month: "&a&lTop voters this month &8(&7page %page%/%pages%&8)"
   top-header: "&a&lTop voters &8(&7page %page%/%pages%&8)"
   top-line: "  &f%rank%. &e%player% &8- &f%total%"
   top-empty: "  &7Nobody has voted yet."
 
   # /royalvotes (admin) output.
   admin:
-    usage: "&cUsage: /%label% <reload|status|fakevote|stats|party>"
+    usage: "&cUsage: /%label% <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test>"
     reloaded: "&aReloaded. &7Listener: %listener%"
     reload-failed: "&cconfig.yml cannot be read, so nothing was reloaded and the file was left as it is: &f%error%"
     status:
@@ -245,3 +355,27 @@ messages:
       started: "&aVote party started."
       set: "&aParty counter set to &f%count%&a."
       not-a-number: "&c'%value%' is not a number."
+    # /royalvotes set, add and remove. %what% is total, streak, best-streak, week or month.
+    edit:
+      usage: "&cUsage: /%label% <set|add|remove> <player> <total|streak|best-streak|week|month> <number>"
+      not-a-number: "&c'%value%' is not a number from 0 to 1000000000."
+      unknown-player: "&c%player% has never been on this server."
+      done: "&aChanged %what% of &f%player%&a from &f%before%&a to &f%after%&a. &7No rewards are given for this."
+    queue:
+      usage: "&cUsage: /%label% queue <player> [clear]"
+      empty: "&7No votes are waiting for &f%player%&7."
+      header: "&f%amount% &7vote(s) waiting for &f%player%&7:"
+      line: "  &8» &f%service% &7as %name%, %ago% ago"
+      cleared: "&aDropped &f%amount%&a waiting vote(s) of &f%player%&a."
+    # Click the line in the chat to copy the key or token.
+    key:
+      line: "&7Votifier v1 public key &8(click to copy)&7: &f%key%"
+      "off": "&cThere is no key: the listener or listener.v1-enabled is off."
+    token:
+      line: "&7Token for &f%service% &8(click to copy)&7: &f%token%"
+      none: "&cThere are no tokens: the listener is off, or require-site-token is on without any site token."
+    test:
+      started: "&7Sending a test vote to the listener on this server..."
+      ok: "&aThe listener accepted a %protocol% vote. &7If sites still cannot reach it, check the firewall and port forwarding."
+      failed: "&cThe listener did not take a %protocol% vote: &f%error%"
+      "off": "&cThe listener is not running: &f%listener%"

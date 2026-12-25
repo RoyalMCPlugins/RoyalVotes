@@ -10,7 +10,11 @@ import com.mystipixel.royalvotes.hook.VotesExpansion;
 import com.mystipixel.royalvotes.net.AddressRules;
 import com.mystipixel.royalvotes.net.ReplayGuard;
 import com.mystipixel.royalvotes.net.RsaKeys;
+import com.mystipixel.royalvotes.net.SelfTest;
 import com.mystipixel.royalvotes.net.VoteServer;
+import com.mystipixel.royalvotes.site.Reminders;
+import com.mystipixel.royalvotes.site.VoteMenu;
+import com.mystipixel.royalvotes.site.VoteSites;
 import com.mystipixel.royalvotes.util.AtomicFiles;
 import com.mystipixel.royalvotes.util.Text;
 import com.vexsoftware.votifier.model.Vote;
@@ -31,13 +35,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.lang.reflect.InvocationTargetException;
 import java.math.BigInteger;
-import java.util.ArrayList;
 import java.security.KeyPair;
 import java.security.SecureRandom;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 
 /**
@@ -55,6 +64,14 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
     private VoteStore store;
     private VoteService votes;
     private VoteServer server;
+    private VoteSites sites = VoteSites.load(List.of(), ZoneId.systemDefault(), UnaryOperator.identity(), warning -> { });
+    private VoteMenu menu;
+    private Reminders reminders;
+    private VoteCommand voteCommand;
+    private final SelfTest selfTest = new SelfTest();
+    // what the running listener accepts, for the staff commands
+    private Map<String, String> listenerTokens = Map.of();
+    private KeyPair listenerKeys;
     // outlives listener restarts, so a /royalvotes reload does not reopen the replay window
     private ReplayGuard replays;
     private final Object replayWriteLock = new Object();
@@ -99,12 +116,15 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             return;
         }
         this.votes = new VoteService(this, store);
-        votes.reload(getConfig());
+        this.menu = new VoteMenu(this);
+        this.reminders = new Reminders(this);
+        applyConfig();
 
         getServer().getPluginManager().registerEvents(this, this);
+        getServer().getPluginManager().registerEvents(menu, this);
         getServer().getPluginManager().registerEvents(new JoinListener(this), this);
 
-        VoteCommand voteCommand = new VoteCommand(this);
+        voteCommand = new VoteCommand(this);
         register("vote", voteCommand);
         register("votetop", voteCommand);
         RoyalVotesCommand admin = new RoyalVotesCommand(this);
@@ -123,9 +143,15 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
 
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             votes.expireQueue();
+            reminders.tick();
             store.saveIfDirty(true);
         }, HOUSEKEEPING_TICKS, HOUSEKEEPING_TICKS);
         Bukkit.getScheduler().runTaskTimer(this, () -> {
+            votes.tickParty();
+            menu.tick();
+        }, 20L, 20L);
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            votes.closeFinishedPeriods();
             store.saveIfDirty(true);
             saveReplays(true);
         }, SAVE_TICKS, SAVE_TICKS);
@@ -154,6 +180,9 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         if (server != null) {
             server.stop();
             server = null;
+        }
+        if (menu != null) {
+            menu.closeAll();
         }
         if (expansion != null) {
             expansion.unregister();
@@ -271,9 +300,17 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             return broken;
         }
         reloadConfig();
-        votes.reload(getConfig());
+        applyConfig();
         startListener();
         return Optional.empty();
+    }
+
+    private void applyConfig() {
+        votes.reload(getConfig());
+        sites = VoteSites.load(getConfig().getMapList("links.sites"), votes.zone(), VoteService::sanitiseService,
+                getLogger()::warning);
+        menu.reload(getConfig());
+        reminders.reload(getConfig());
     }
 
     private Optional<String> configProblem() {
@@ -286,6 +323,8 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             server.stop();
             server = null;
         }
+        listenerTokens = Map.of();
+        listenerKeys = null;
         ConfigurationSection config = getConfig().getConfigurationSection("listener");
         if (config == null || !config.getBoolean("enabled", true)) {
             listenerState = ListenerState.DISABLED;
@@ -336,6 +375,8 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             replays.configure(window, cooldown);
         }
 
+        listenerTokens = tokens;
+        listenerKeys = keys;
         server = new VoteServer(getLogger(), host, port, keys == null ? null : keys.getPrivate(),
                 service -> tokens.getOrDefault(service, tokens.get("default")),
                 this::onVoteFromNetwork, debug(), limits, replays);
@@ -438,7 +479,7 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             // that failed to parse would replace the owner's file with little more than this token.
             if (configProblem().isEmpty()) {
                 getConfig().set("listener.tokens.default", generated);
-                saveConfig();
+                saveToken(generated);
                 getLogger().info("Generated a v2 token; it is in config.yml under listener.tokens.default.");
             } else {
                 getLogger().warning("config.yml cannot be read, so the generated v2 token was not saved"
@@ -448,17 +489,73 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         return Map.copyOf(tokens);
     }
 
+    // only that one line: saveConfig() rewrites the whole file, and the owner's layout with it
+    private void saveToken(String token) {
+        File file = new File(getDataFolder(), "config.yml");
+        try {
+            Optional<String> filled = ConfigFiles.withDefaultToken(Files.readString(file.toPath()), token);
+            if (filled.isPresent()) {
+                AtomicFiles.write(file.toPath(), filled.get(), false);
+                return;
+            }
+        } catch (IOException unreadable) {
+            getLogger().log(Level.WARNING, "Could not write the v2 token into config.yml; saving the whole file"
+                    + " instead", unreadable);
+        }
+        saveConfig();
+    }
+
     // called on a connection thread
     private void onVoteFromNetwork(Vote vote) {
-        if (isEnabled()) {
+        if (!selfTest.isTestVote(vote) && isEnabled()) {
             Bukkit.getScheduler().runTask(this, () -> votes.receive(vote));
         }
+    }
+
+    /**
+     * Send a vote to our own listener over each protocol it accepts. Must be called on the main thread.
+     *
+     * @param done gets, on the main thread, the result per protocol: null where the vote arrived, otherwise why
+     *             it did not. Empty when nothing is listening.
+     */
+    public void testListener(Consumer<Map<String, String>> done) {
+        if (listenerState != ListenerState.LISTENING) {
+            done.accept(Map.of());
+            return;
+        }
+        String host = listenerHost;
+        int port = listenerPort;
+        // any token will do; without a shared one, that of the first site
+        Optional<Map.Entry<String, String>> token = listenerTokens.entrySet().stream()
+                .min(Comparator.comparing(entry -> entry.getKey().equals("default") ? "" : entry.getKey()));
+        KeyPair keys = listenerKeys;
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            Map<String, String> results = new LinkedHashMap<>();
+            token.ifPresent(entry -> results.put("v2", selfTest.v2(host, port, entry.getKey(), entry.getValue())));
+            if (keys != null) {
+                results.put("v1", selfTest.v1(host, port, "RoyalVotes", keys.getPublic()));
+            }
+            if (isEnabled()) {
+                Bukkit.getScheduler().runTask(this, () -> done.accept(results));
+            }
+        });
+    }
+
+    /** The v1 key as vote sites want it pasted, or null when v1 is off. */
+    public String publicKeyText() {
+        return listenerKeys == null ? null : RsaKeys.publicKeyText(listenerKeys);
+    }
+
+    /** Service name to v2 token, with "default" for the shared one; empty when the listener is off. */
+    public Map<String, String> tokens() {
+        return listenerTokens;
     }
 
     private void register(String name, VoteCommand executor) {
         PluginCommand command = getCommand(name);
         if (command != null) {
             command.setExecutor(executor);
+            command.setTabCompleter(executor);
         }
     }
 
@@ -497,6 +594,22 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
 
     public VoteStore store() {
         return store;
+    }
+
+    public VoteSites sites() {
+        return sites;
+    }
+
+    public VoteMenu menu() {
+        return menu;
+    }
+
+    public Reminders reminders() {
+        return reminders;
+    }
+
+    public VoteCommand links() {
+        return voteCommand;
     }
 
     public VoteService votes() {

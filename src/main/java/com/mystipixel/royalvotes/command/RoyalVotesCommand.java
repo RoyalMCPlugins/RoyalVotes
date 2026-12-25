@@ -1,11 +1,16 @@
 package com.mystipixel.royalvotes.command;
 
+import com.mystipixel.royalcommon.config.Durations;
 import com.mystipixel.royalvotes.RoyalVotesPlugin;
 import com.mystipixel.royalvotes.VoteService;
+import com.mystipixel.royalvotes.data.PendingVote;
+import com.mystipixel.royalvotes.data.Period;
 import com.mystipixel.royalvotes.data.PlayerStats;
 import com.mystipixel.royalvotes.util.Text;
 import com.vexsoftware.votifier.model.Vote;
+import net.kyori.adventure.text.event.ClickEvent;
 import org.bukkit.Bukkit;
+import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -16,10 +21,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.TreeMap;
 
 public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
 
-    private static final List<String> SUBCOMMANDS = List.of("reload", "status", "fakevote", "stats", "party");
+    private static final List<String> SUBCOMMANDS = List.of("reload", "status", "fakevote", "stats", "party",
+            "set", "add", "remove", "queue", "key", "token", "test");
+    private static final List<String> EDITS = List.of("set", "add", "remove");
+    private static final List<String> TAKE_PLAYER = List.of("fakevote", "stats", "queue", "set", "add", "remove");
+    private static final List<String> FIELDS = List.of("total", "streak", "best-streak", "week", "month");
+    private static final int MAX_AMOUNT = 1_000_000_000;
 
     private final RoyalVotesPlugin plugin;
 
@@ -71,7 +82,7 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                     return true;
                 }
                 PlayerStats stats = plugin.store().findByName(args[1]);
-                int queued = plugin.store().pendingCount(args[1]);
+                int queued = plugin.votes().queued(args[1]).size();
                 if (stats == null) {
                     say(sender, plugin.message("admin.stats.none", "player", args[1], "queued", String.valueOf(queued)));
                     return true;
@@ -83,7 +94,6 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
             }
             case "party" -> {
                 if (args.length >= 2 && args[1].equalsIgnoreCase("start")) {
-                    plugin.store().partyCount(0);
                     plugin.votes().startPartyFromCommand();
                     say(sender, plugin.message("admin.party.started"));
                 } else if (args.length >= 3 && args[1].equalsIgnoreCase("set")) {
@@ -97,9 +107,133 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                     say(sender, plugin.message("admin.party.usage", "label", label));
                 }
             }
+            case "set", "add", "remove" -> edit(sender, label, sub, args);
+            case "queue" -> queue(sender, label, args);
+            case "key" -> {
+                String key = plugin.publicKeyText();
+                if (key == null) {
+                    say(sender, plugin.message("admin.key.off"));
+                } else {
+                    copyable(sender, plugin.message("admin.key.line", "key", key), key);
+                }
+            }
+            case "token" -> {
+                if (plugin.tokens().isEmpty()) {
+                    say(sender, plugin.message("admin.token.none"));
+                }
+                new TreeMap<>(plugin.tokens()).forEach((service, token) -> copyable(sender,
+                        plugin.message("admin.token.line", "service", service, "token", token), token));
+            }
+            case "test" -> {
+                say(sender, plugin.message("admin.test.started"));
+                plugin.testListener(results -> {
+                    if (results.isEmpty()) {
+                        say(sender, plugin.message("admin.test.off", "listener", plugin.listenerSummary()));
+                    }
+                    results.forEach((protocol, problem) -> say(sender, problem == null
+                            ? plugin.message("admin.test.ok", "protocol", protocol)
+                            : plugin.message("admin.test.failed", "protocol", protocol, "error", problem)));
+                });
+            }
             default -> say(sender, plugin.message("admin.usage", "label", label));
         }
         return true;
+    }
+
+    /** {@code /rv set|add|remove <player> <field> <number>}. */
+    private void edit(CommandSender sender, String label, String action, String[] args) {
+        String field = args.length < 4 ? "" : args[2].toLowerCase(Locale.ROOT);
+        if (!FIELDS.contains(field)) {
+            say(sender, plugin.message("admin.edit.usage", "label", label));
+            return;
+        }
+        int amount;
+        try {
+            amount = Integer.parseInt(args[3]);
+        } catch (NumberFormatException notNumber) {
+            amount = -1;
+        }
+        if (amount < 0 || amount > MAX_AMOUNT) {
+            say(sender, plugin.message("admin.edit.not-a-number", "value", args[3]));
+            return;
+        }
+        PlayerStats stats = statsToEdit(args[1]);
+        if (stats == null) {
+            say(sender, plugin.message("admin.edit.unknown-player", "player", args[1]));
+            return;
+        }
+        // a week or month that has just ended must be closed before its votes are changed
+        plugin.votes().closeFinishedPeriods();
+        int before = read(stats, field);
+        long wanted = switch (action) {
+            case "add" -> (long) before + amount;
+            case "remove" -> (long) before - amount;
+            default -> amount;
+        };
+        write(stats, field, (int) Math.min(Math.max(wanted, 0), MAX_AMOUNT));
+        plugin.store().markDirty();
+        plugin.store().saveIfDirty(true);
+        say(sender, plugin.message("admin.edit.done", "player", stats.name(), "what", field,
+                "before", String.valueOf(before), "after", String.valueOf(read(stats, field))));
+    }
+
+    // somebody who has never voted can still be given votes, as long as the server has seen them
+    private PlayerStats statsToEdit(String name) {
+        // who has the name now goes first: the totals of somebody who gave it up may still be listed under it
+        OfflinePlayer player = Bukkit.getPlayerExact(name);
+        if (player == null) {
+            player = Bukkit.getOfflinePlayerIfCached(name);
+        }
+        return player == null || player.getName() == null || !player.isOnline() && !player.hasPlayedBefore()
+                ? plugin.store().findByName(name) : plugin.store().stats(player.getUniqueId(), player.getName());
+    }
+
+    private int read(PlayerStats stats, String field) {
+        return switch (field) {
+            case "total" -> stats.total();
+            case "streak" -> plugin.votes().liveStreak(stats);
+            case "best-streak" -> stats.bestStreak();
+            case "week" -> stats.votes(Period.WEEK, plugin.store().period(Period.WEEK));
+            default -> stats.votes(Period.MONTH, plugin.store().period(Period.MONTH));
+        };
+    }
+
+    private void write(PlayerStats stats, String field, int value) {
+        switch (field) {
+            case "total" -> stats.total(value);
+            case "streak" -> {
+                stats.streak(value);
+                // as if they had voted yesterday, so the streak is alive and today's vote carries it on
+                stats.lastVoteDay(Math.max(stats.lastVoteDay(), plugin.votes().today() - 1));
+            }
+            case "best-streak" -> stats.bestStreak(value);
+            case "week" -> stats.votes(Period.WEEK, plugin.store().period(Period.WEEK), value);
+            default -> stats.votes(Period.MONTH, plugin.store().period(Period.MONTH), value);
+        }
+    }
+
+    /** {@code /rv queue <player> [clear]}. */
+    private void queue(CommandSender sender, String label, String[] args) {
+        if (args.length < 2) {
+            say(sender, plugin.message("admin.queue.usage", "label", label));
+            return;
+        }
+        if (args.length > 2 && args[2].equalsIgnoreCase("clear")) {
+            say(sender, plugin.message("admin.queue.cleared", "player", args[1],
+                    "amount", String.valueOf(plugin.votes().clearQueued(args[1]))));
+            return;
+        }
+        List<PendingVote> waiting = plugin.votes().queued(args[1]);
+        if (waiting.isEmpty()) {
+            say(sender, plugin.message("admin.queue.empty", "player", args[1]));
+            return;
+        }
+        say(sender, plugin.message("admin.queue.header", "player", args[1], "amount", String.valueOf(waiting.size())));
+        long now = System.currentTimeMillis();
+        for (PendingVote vote : waiting) {
+            say(sender, plugin.message("admin.queue.line", "service", vote.service(), "name", vote.username(),
+                    "ago", Durations.format(now - vote.receivedAt())));
+        }
     }
 
     @Override
@@ -107,16 +241,26 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
         List<String> options = new ArrayList<>();
         if (args.length == 1) {
             options.addAll(SUBCOMMANDS);
-        } else if (args.length == 2 && (args[0].equalsIgnoreCase("fakevote") || args[0].equalsIgnoreCase("stats"))) {
+        } else if (args.length == 2 && TAKE_PLAYER.contains(args[0].toLowerCase(Locale.ROOT))) {
             for (Player online : Bukkit.getOnlinePlayers()) {
                 options.add(online.getName());
             }
         } else if (args.length == 2 && args[0].equalsIgnoreCase("party")) {
             options.addAll(List.of("start", "set"));
+        } else if (args.length == 3 && EDITS.contains(args[0].toLowerCase(Locale.ROOT))) {
+            options.addAll(FIELDS);
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("queue")) {
+            options.add("clear");
         }
         String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
         options.removeIf(option -> !option.toLowerCase(Locale.ROOT).startsWith(typed));
         return options;
+    }
+
+    private static void copyable(CommandSender sender, String message, String value) {
+        if (!message.isEmpty()) {
+            sender.sendMessage(Text.chat(message).clickEvent(ClickEvent.copyToClipboard(value)));
+        }
     }
 
     private static void say(CommandSender sender, String message) {

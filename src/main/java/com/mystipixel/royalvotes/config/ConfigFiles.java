@@ -7,6 +7,8 @@ import org.yaml.snakeyaml.error.MarkedYAMLException;
 import java.io.File;
 import java.io.IOException;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Strict YAML loading. {@code YamlConfiguration.loadConfiguration} answers a file it cannot parse with an
@@ -16,6 +18,7 @@ import java.util.Optional;
 public final class ConfigFiles {
 
     private static final int MAX_PROBLEM_LENGTH = 200;
+    private static final Pattern EMPTY_DEFAULT = Pattern.compile("(?m)^([ ]+default:[ ]*)(\"\"|'')");
 
     private ConfigFiles() {
     }
@@ -37,6 +40,27 @@ public final class ConfigFiles {
         } catch (IOException | RuntimeException unreadable) {
             return Optional.of(oneLine(String.valueOf(unreadable.getMessage())));
         }
+    }
+
+    /**
+     * config.yml with a v2 token filled in where it says {@code default: ""}, and every other character as it
+     * was. Empty when there is no such line, or when filling it in does not set listener.tokens.default.
+     */
+    public static Optional<String> withDefaultToken(String config, String token) {
+        Matcher line = EMPTY_DEFAULT.matcher(config);
+        while (line.find()) {
+            String filled = config.substring(0, line.start(2)) + '"' + token + '"' + config.substring(line.end(2));
+            YamlConfiguration yaml = new YamlConfiguration();
+            try {
+                yaml.loadFromString(filled);
+            } catch (InvalidConfigurationException broken) {
+                continue;
+            }
+            if (token.equals(yaml.getString("listener.tokens.default"))) {
+                return Optional.of(filled);
+            }
+        }
+        return Optional.empty();
     }
 
     /** "line 12: found character '\t' that cannot start any token", where the parser says where. */
