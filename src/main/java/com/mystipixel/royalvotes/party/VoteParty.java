@@ -200,8 +200,10 @@ public final class VoteParty {
         store.saveIfDirty(true);
 
         begin(players);
-        payable.forEach(this::reward);
-        plugin.votes().saveAfterParty(payable);
+        if (!playerReward.isEmpty()) {
+            payable.forEach(this::reward);
+            plugin.votes().saveAfterParty(payable);
+        }
         for (Player player : players) {
             if (!payable.contains(player)) {
                 plugin.votes().deliverQueued(player);

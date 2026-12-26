@@ -64,6 +64,10 @@ public final class SkyblockProfiles {
         held.add(player);
     }
 
+    public boolean isHeld(UUID player) {
+        return held.contains(player);
+    }
+
     public List<UUID> held() {
         return List.copyOf(held);
     }

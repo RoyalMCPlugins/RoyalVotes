@@ -72,7 +72,8 @@ blocked-features:
 ```
 
 Rewards of votes, vote parties and leaderboards are then kept until the player switches to a profile that allows them, and
-the player is told so. The limits for offline players apply to them too: `offline.max-per-player` and
+the player is told so. As for a player who is offline, a waiting vote counts towards the player's total, streak and site
+timers once it is paid. The limits for offline players apply to them too: `offline.max-per-player` and
 `offline.expire-days`.
 
 If RoyalSkyblock is missing or does not start on a server that used it, rewards wait instead of going to the wrong place.

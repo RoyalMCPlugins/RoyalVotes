@@ -102,7 +102,9 @@ class SkyblockProfilesTest {
     void aBlockedPlayerIsToldOnceUntilTheyAreReleased() throws Exception {
         SkyblockProfiles profiles = start(new PretendSkyblock());
 
+        assertFalse(profiles.isHeld(player));
         profiles.hold(player);
+        assertTrue(profiles.isHeld(player));
         assertEquals(List.of(player), profiles.held());
         assertTrue(profiles.firstTimeBlocked(player));
         assertFalse(profiles.firstTimeBlocked(player));

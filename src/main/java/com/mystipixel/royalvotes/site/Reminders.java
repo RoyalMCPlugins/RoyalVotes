@@ -58,8 +58,7 @@ public final class Reminders {
                 continue;
             }
             PlayerStats stats = plugin.store().peek(player.getUniqueId());
-            // a vote of today may be waiting for the player to switch profiles
-            if (plugin.votes().canVote(stats) && !plugin.votes().queuedToday(player.getName())) {
+            if (plugin.votes().canVote(stats) && !plugin.votes().votedButHeld(player)) {
                 last.put(player.getUniqueId(), now);
                 // without site timers this only runs for players who have not voted today, as on joining
                 send(player, stats, plugin.sites().anyTracked() ? repeatMessages : messages);

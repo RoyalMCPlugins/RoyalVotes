@@ -57,8 +57,6 @@ import java.util.regex.Pattern;
 public final class VoteService {
 
     private static final Pattern UNSAFE_SERVICE = Pattern.compile("[^A-Za-z0-9._-]");
-    // a vote party pays everybody at once, and writing that many players in one tick would be felt
-    private static final int PARTY_SAVES_PER_TICK = 4;
 
     private record Bonus(String id, double chance, Reward reward) {
     }
@@ -232,7 +230,9 @@ public final class VoteService {
             payouts.execute(() -> deliverLive(player, pending));
             return Received.DELIVERED;
         }
-        if (player != null && payout == Payout.LATER) {
+        // held votes are paid within a second; one that overtook them could break the streak
+        if (player != null && (payout == Payout.LATER
+                || payout == Payout.NOW && profiles.isHeld(player.getUniqueId()))) {
             hold(player, pending);
             return Received.HELD;
         }
@@ -255,7 +255,7 @@ public final class VoteService {
         return Received.HELD;
     }
 
-    // not limited by offline.max-per-player: they are online, and only waiting for their profile to load
+    // not limited by offline.max-per-player: they are online, so without RoyalSkyblock this vote would have been paid
     private void hold(Player player, PendingVote vote) {
         store.requeue(List.of(vote));
         store.saveIfDirty(true);
@@ -395,6 +395,11 @@ public final class VoteService {
         }
     }
 
+    /** Whether a vote of today waits for this online player's profile. */
+    public boolean votedButHeld(Player player) {
+        return profiles.inUse() && queuedToday(player.getName());
+    }
+
     public void left(UUID uuid) {
         profiles.release(uuid);
     }
@@ -508,10 +513,9 @@ public final class VoteService {
         if (votes == 0) {
             return;
         }
-        tell(player, plugin.message("queued-delivered", "amount", String.valueOf(votes)));
-        if (profiles.inUse()) {
-            tell(player, plugin.message("rewards-on-profile"));
-        }
+        String amount = String.valueOf(votes);
+        tell(player, profiles.inUse() ? plugin.message("queued-delivered-profile", "amount", amount)
+                : plugin.message("queued-delivered", "amount", amount));
     }
 
     /** Pay votes and prizes that the database has already counted and handed to this server. */
@@ -599,7 +603,7 @@ public final class VoteService {
             store.saveIfDirty(true);
             return;
         }
-        if (!canBePaid(player)) {
+        if (profiles.payout(player.getUniqueId()) != Payout.NOW) {
             hold(player, vote);
             return;
         }
@@ -610,16 +614,13 @@ public final class VoteService {
         }
     }
 
-    /** Write what a vote party gave these players, a few of them per tick. */
+    /**
+     * Save the profiles that a vote party has just paid into, since the party is not held again after a crash. In the
+     * same tick: RoyalSkyblock does the writing on its own thread.
+     */
     public void saveAfterParty(List<Player> paid) {
-        for (int i = 0; i < paid.size(); i++) {
-            Player player = paid.get(i);
-            Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                // those who left have been saved
-                if (player.isOnline()) {
-                    savePayout(player);
-                }
-            }, 1 + i / PARTY_SAVES_PER_TICK);
+        if (profiles.inUse()) {
+            skyblock.saveNow(paid.stream().map(Player::getUniqueId).toArray(UUID[]::new));
         }
     }
 

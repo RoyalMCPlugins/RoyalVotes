@@ -324,10 +324,10 @@ links:
 # Blank a message to silence it.
 messages:
   queued-delivered: "&a&lVOTE &8» &7You received rewards for &f%amount% &7vote(s) cast while you were away."
-  # Only with RoyalSkyblock. The first is sent after the line above. The second is sent when the gamemode of the
+  # Only with RoyalSkyblock. The first replaces the line above. The second is sent when the gamemode of the
   # player's profile does not allow vote rewards ("votes" in its blocked-features).
-  rewards-on-profile: "&a&lVOTE &8» &7They went to the SkyBlock profile you are on now."
-  rewards-blocked: "&a&lVOTE &8» &7This SkyBlock profile cannot take vote rewards, so they wait for you. Switch to another profile within &f%days% &7day(s) of voting to get them."
+  queued-delivered-profile: "&a&lVOTE &8» &7You received rewards for &f%amount% &7waiting vote(s). They went to the SkyBlock profile you are on now."
+  rewards-blocked: "&a&lVOTE &8» &7This SkyBlock profile cannot take vote rewards, so they wait for you. Switch to another profile to get them. Votes are kept for &f%days% &7day(s)."
   # Sent before the reward of a vote party that started while the player was offline.
   party-missed: "&d&lVOTE PARTY &8» &7A vote party you voted for started while you were away."
   # %status% in links.line
