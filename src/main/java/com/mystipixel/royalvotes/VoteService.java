@@ -92,7 +92,7 @@ public final class VoteService {
         this.store = store;
         this.profiles = profiles;
         this.skyblock = SkyblockSave.register(plugin);
-        this.coins = new RewardCoins(plugin);
+        this.coins = new RewardCoins(plugin, profiles);
         this.party = new VoteParty(plugin, store, coins);
         this.boards = new Leaderboards(plugin, store, coins);
         // on the first tick: EconGuard may enable after RoyalVotes. Not a softdepend, since EconGuard loads after

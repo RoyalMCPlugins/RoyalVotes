@@ -41,6 +41,7 @@ class SkyblockProfilesTest {
         SkyblockProfiles profiles = start(new PretendSkyblock(Skyblock.State.ABSENT));
 
         assertEquals(Payout.NOW, profiles.payout(player));
+        assertNull(profiles.profile(player));
         assertFalse(profiles.inUse());
         assertNull(profiles.closed());
     }
@@ -53,7 +54,9 @@ class SkyblockProfilesTest {
 
         skyblock.startJoining(player);
         assertEquals(Payout.LATER, profiles.payout(player));
+        assertNull(profiles.profile(player));
         skyblock.join(player, solo);
+        assertEquals(solo.toString(), profiles.profile(player));
         assertEquals(Payout.NOW, profiles.payout(player));
         skyblock.changeServer(player);
         assertEquals(Payout.LATER, profiles.payout(player), "their inventory has left already");
