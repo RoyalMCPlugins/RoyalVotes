@@ -116,6 +116,7 @@ listener:
 # The standard vote event is fired then too, so plugins that only count votes for
 # online players (EcoBattlepass's vote task is one) do not miss them.
 offline:
+  # With RoyalSkyblock, votes also wait here while a player's profile does not allow vote rewards.
   max-per-player: 20
   # Queued votes older than this are dropped (a typo'd username never joins).
   expire-days: 7
@@ -323,6 +324,10 @@ links:
 # Blank a message to silence it.
 messages:
   queued-delivered: "&a&lVOTE &8» &7You received rewards for &f%amount% &7vote(s) cast while you were away."
+  # Only with RoyalSkyblock. The first replaces the line above. The second is sent when the gamemode of the
+  # player's profile does not allow vote rewards ("votes" in its blocked-features).
+  queued-delivered-profile: "&a&lVOTE &8» &7You received rewards for &f%amount% &7waiting vote(s). They went to the SkyBlock profile you are on now."
+  rewards-blocked: "&a&lVOTE &8» &7This SkyBlock profile cannot take vote rewards, so they wait for you. Switch to another profile to get them. Votes are kept for &f%days% &7day(s)."
   # Sent before the reward of a vote party that started while the player was offline.
   party-missed: "&d&lVOTE PARTY &8» &7A vote party you voted for started while you were away."
   # %status% in links.line
@@ -341,7 +346,7 @@ messages:
 
   # /royalvotes (admin) output.
   admin:
-    usage: "&cUsage: /%label% <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test|import>"
+    usage: "&cUsage: /%label% <reload|status|fakevote|stats|party|set|add|remove|queue|key|token|test|import|skyblock-removed>"
     reloaded: "&aReloaded. &7Listener: %listener%"
     reload-failed: "&cconfig.yml cannot be read, so nothing was reloaded and the file was left as it is: &f%error%"
     status:
@@ -353,7 +358,13 @@ messages:
       party-progress: "%current%/%required%"
       party-off: "off"
       storage: "&7Votes are kept in: &f%storage%"
-    # %storage% in the line above
+      # Only on servers with RoyalSkyblock
+      skyblock: "&7RoyalSkyblock: &f%skyblock%"
+    # %skyblock% in the line above
+    skyblock:
+      running: "running, rewards go to the profile a player is on"
+      closed: "NOT usable (%reason%), so vote rewards wait. See the console."
+    # %storage% in the storage line
     storage:
       file: "data.yml"
       database: "the shared database"
@@ -376,6 +387,7 @@ messages:
       sent: "&aSent a test vote for &f%player%&a via &f%service%&a."
       sent-queued: "&aSent a test vote for &f%player%&a via &f%service%&a. &7They are offline, so it is queued."
       sent-shared: "&aSent a test vote for &f%player%&a via &f%service%&a. &7It is paid on the server they are on."
+      sent-held: "&aSent a test vote for &f%player%&a via &f%service%&a. &7Their SkyBlock profile cannot take rewards now, so it is queued."
       queue-full: "&cTest vote for &f%player%&c via &f%service%&c was dropped: they already have &f%max%&c votes queued (offline.max-per-player)."
       invalid-username: "&cTest vote ignored: &f%player%&c is not a valid player name."
     stats:
@@ -412,6 +424,12 @@ messages:
       no-file: "&cThere is no data.yml on this server."
       unreadable: "&cdata.yml cannot be read, so nothing was imported. See the console."
       not-shared: "&cVotes are kept in data.yml here. &7Set storage.type to MYSQL first."
+    # For a server that used RoyalSkyblock and no longer has it.
+    skyblock-removed:
+      ask: "&eOnly if RoyalSkyblock was removed from this server for good: &f/%label% skyblock-removed confirm&e. This counts for all Royal plugins."
+      done: "&aNoted. &7Restart the server; rewards are then paid without profiles."
+      still-there: "&cRoyalSkyblock is still installed on this server."
+      failed: "&cThat could not be saved. See the console."
     test:
       started: "&7Sending a test vote to the listener on this server..."
       ok: "&aThe listener accepted a %protocol% vote. &7If sites still cannot reach it, check the firewall and port forwarding."

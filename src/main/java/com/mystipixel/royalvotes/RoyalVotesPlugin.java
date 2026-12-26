@@ -3,12 +3,15 @@ package com.mystipixel.royalvotes;
 import com.mystipixel.royalcommon.config.MissingKeys;
 import com.mystipixel.royalcommon.config.ConfigFile;
 import com.mystipixel.royalcommon.config.BadYamlException;
+import com.mystipixel.royalcommon.profile.ProfileAnswer;
+import com.mystipixel.royalcommon.profile.ProfileScope;
 import com.mystipixel.royalcommon.util.Startup;
 import com.mystipixel.royalvotes.command.RoyalVotesCommand;
 import com.mystipixel.royalvotes.command.VoteCommand;
 import com.mystipixel.royalvotes.config.ConfigFiles;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.LibreforgeHook;
+import com.mystipixel.royalvotes.hook.SkyblockProfiles;
 import com.mystipixel.royalvotes.hook.StaleVoteForwarder;
 import com.mystipixel.royalvotes.hook.VotesExpansion;
 import com.mystipixel.royalvotes.net.AddressRules;
@@ -49,6 +52,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -69,6 +73,8 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
 
     private VoteStore store;
     private VoteService votes;
+    private ProfileScope profileScope;
+    private SkyblockProfiles profiles;
     private VoteServer server;
     private VoteSites sites = VoteSites.load(List.of(), ZoneId.systemDefault(), UnaryOperator.identity(), warning -> { });
     private Network network;
@@ -131,7 +137,11 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
-        this.votes = new VoteService(this, store);
+        // RoyalSkyblock is not a softdepend: it loads after libreforge, and libreforge after "Votifier", which this
+        // plugin provides. The scope notices when it starts later.
+        this.profileScope = ProfileScope.builder(this).build();
+        this.profiles = new SkyblockProfiles(profileScope);
+        this.votes = new VoteService(this, store, profiles);
         this.menu = new VoteMenu(this);
         this.reminders = new Reminders(this);
         applyConfig();
@@ -148,6 +158,13 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 getLogger().info("This server still has a data.yml from before it used the database. Its votes are"
                         + " not used; \"/royalvotes import\" adds them to the database.");
             }
+        }
+
+        try {
+            profileScope.start();
+        } catch (IOException | SQLException failed) {
+            Startup.fail(this, "Could not start the RoyalSkyblock support", failed);
+            return;
         }
 
         getServer().getPluginManager().registerEvents(this, this);
@@ -223,6 +240,9 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
             metrics = null;
         }
         saveReplays(false);
+        if (profileScope != null) {
+            profileScope.stop();
+        }
         if (votes != null) {
             votes.requeueInFlight();
         }
@@ -614,6 +634,20 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
         }
         return network.isFailing() ? message("admin.storage.failing", "unsent", String.valueOf(network.unsentCount()))
                 : message("admin.storage.database");
+    }
+
+    /** What the status command says about RoyalSkyblock, or null on a server that never had it. */
+    public String skyblockSummary() {
+        if (!profiles.inUse()) {
+            return null;
+        }
+        ProfileAnswer.Reason closed = profiles.closed();
+        return closed == null ? message("admin.skyblock.running")
+                : message("admin.skyblock.closed", "reason", closed.name().toLowerCase(Locale.ROOT).replace('_', ' '));
+    }
+
+    public SkyblockProfiles profiles() {
+        return profiles;
     }
 
     /** The v1 key as vote sites want it pasted, or null when v1 is off. */

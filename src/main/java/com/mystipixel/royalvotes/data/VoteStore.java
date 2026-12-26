@@ -511,13 +511,21 @@ public final class VoteStore {
         markDirty();
     }
 
+    /** Whether {@link #takePrizes} would find anything. */
+    public boolean hasPrize(UUID uuid, Predicate<String> isName) {
+        return prizes.stream().anyMatch(prize -> isFor(prize, uuid, isName));
+    }
+
+    private static boolean isFor(Prize prize, UUID uuid, Predicate<String> isName) {
+        return prize.uuid() != null ? prize.uuid().equals(uuid) : isName.test(prize.username());
+    }
+
     /**
      * Remove and return the prizes of this player: by UUID, or by name where no UUID was known. A Bedrock player
      * can be on the list of one vote party under two spellings; that is still one prize.
      */
     public List<Prize> takePrizes(UUID uuid, Predicate<String> isName) {
-        List<Prize> taken = prizes.stream().filter(prize -> prize.uuid() != null ? prize.uuid().equals(uuid)
-                : isName.test(prize.username())).toList();
+        List<Prize> taken = prizes.stream().filter(prize -> isFor(prize, uuid, isName)).toList();
         if (taken.isEmpty()) {
             return taken;
         }

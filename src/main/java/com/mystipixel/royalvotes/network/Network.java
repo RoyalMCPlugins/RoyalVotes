@@ -246,9 +246,12 @@ public final class Network {
      */
     public void claim(Player player, boolean joined) {
         UUID uuid = player.getUniqueId();
-        if (!payHere || closing || !claiming.add(uuid)) {
+        if (!payHere || closing || claiming.contains(uuid)
+                || !(isWaiting(player) ? votes.canBePaidOrHold(player) : votes.canBePaid(player))) {
             return;
         }
+        claiming.add(uuid);
+        boolean waited = votes.release(player) || joined;
         String name = player.getName();
         Set<String> names = new HashSet<>();
         votes.queueNames(name).forEach(queued -> names.add(queued.toLowerCase(Locale.ROOT)));
@@ -262,19 +265,19 @@ public final class Network {
             }
             store.mirror(claim.stats());
             Player here = Bukkit.getPlayer(uuid);
-            if (closing || here == null || !here.isOnline()) {
+            if (closing || here == null || !here.isOnline() || !votes.canBePaidOrHold(here)) {
                 run("return votes that could not be paid", () -> {
                     sql.putBack(uuid, claim.votes(), claim.prizes());
                     return null;
-                }, done -> { }, () -> plugin.getLogger().severe(name + " left before " + claim.votes().size()
-                        + " vote(s) and " + claim.prizes().size() + " prize(s) could be paid, and they could not be"
+                }, done -> { }, () -> plugin.getLogger().severe(name + " left, or changed profile, before "
+                        + claim.votes().size() + " vote(s) and " + claim.prizes().size() + " prize(s) could be paid, and they could not be"
                         + " returned to the database. Votes from: " + claim.votes().stream()
                         .map(vote -> vote.vote().service()).toList() + "; prizes: " + claim.prizes().stream()
                         .map(prize -> prize.prize().kind() + " " + prize.prize().period()).toList()));
                 return;
             }
             votes.payClaim(here, claim.votes(), claim.prizes().stream().map(SqlStore.ClaimedPrize::prize).toList(),
-                    joined);
+                    waited);
         }, () -> claiming.remove(uuid));
     }
 
@@ -562,7 +565,7 @@ public final class Network {
         // on a lobby, and for those who are still joining
         Map<UUID, String> later = new HashMap<>();
         for (Player player : players) {
-            (payHere && votes.isReady(player) ? ready : later).put(player.getUniqueId(), player.getName());
+            (payHere && votes.canBePaid(player) ? ready : later).put(player.getUniqueId(), player.getName());
         }
         owed.add(new Owed(party, ready, later));
         payParty();
@@ -579,20 +582,23 @@ public final class Network {
             payingParty = false;
             owed.remove(next);
             Map<UUID, String> left = new HashMap<>();
+            List<Player> paid = new ArrayList<>();
             for (UUID uuid : unpaid) {
                 Player player = Bukkit.getPlayer(uuid);
-                if (closing || player == null || !player.isOnline()) {
+                if (closing || player == null || !player.isOnline() || !votes.canBePaid(player)) {
                     left.put(uuid, next.ready().get(uuid));
                 } else {
                     votes.party().reward(player);
+                    paid.add(player);
                 }
             }
+            votes.saveAfterParty(paid);
             if (!left.isEmpty()) {
                 run("keep party rewards for later", () -> {
                     sql.keepPartyPrizes(next.party(), left);
                     return null;
-                }, done -> { }, () -> plugin.getLogger().severe("These players left before they got the reward of a"
-                        + " vote party, and it could not be kept for them: " + left.values()));
+                }, done -> { }, () -> plugin.getLogger().severe("These players left, or changed profile, before they"
+                        + " got the reward of a vote party, and it could not be kept for them: " + left.values()));
             }
         }, () -> {
             payingParty = false;
