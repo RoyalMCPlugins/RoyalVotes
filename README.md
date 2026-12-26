@@ -85,7 +85,8 @@ If you removed it for good, run `/royalvotes skyblock-removed confirm` and resta
 coins a player's vote rewards pay are reported to it as income: `votes/reward` for votes (bonus, streak and
 milestone rewards included) and `votes/party-reward` for vote parties. The amount is what the player's Vault
 balance gained while the reward commands ran, so nothing has to be configured. Items, other currencies,
-commands that pay later and `party.global-commands` are not reported. Without EconGuard nothing changes.
+commands that pay later and `party.global-commands` are not reported. With RoyalSkyblock the report names the profile
+that was paid, if your EconGuard version can store it. Without EconGuard nothing changes.
 
 ## Setup
 

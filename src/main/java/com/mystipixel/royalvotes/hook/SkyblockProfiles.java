@@ -47,6 +47,12 @@ public final class SkyblockProfiles {
         };
     }
 
+    /** The profile the player is on, or null while none is loaded and on a server without RoyalSkyblock. */
+    public String profile(UUID player) {
+        ProfileAnswer answer = scope.now(player);
+        return answer.mode() == ProfileAnswer.Mode.PER_PROFILE ? answer.key().scope() : null;
+    }
+
     /** Whether RoyalSkyblock is on this server, or is missing from one that used it. */
     public boolean inUse() {
         return !scope.isPerPlayer();
