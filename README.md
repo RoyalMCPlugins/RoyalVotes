@@ -52,6 +52,32 @@ xp-gain-methods:
 Because queued votes are replayed on join, a player who votes from their phone before logging in
 still gets battlepass progress — with plain Votifier that vote is silently lost.
 
+## RoyalSkyblock
+
+With [RoyalSkyblock](https://github.com/RoyalMCPlugins/RoyalSkyblock) installed there is nothing to set up, and without it
+nothing changes. Vote sites only know a player's name, so votes, streaks, totals and the vote party belong to the player.
+**The rewards go to the profile the player is on when they are paid.** While no profile is loaded (joining, or changing
+servers) they wait, and are paid a moment later.
+
+Vote rewards are allowed on every gamemode, Ironman included. To block them on one, add `votes` to its file in
+`plugins/RoyalSkyblock/gamemodes/`:
+
+```yaml
+# ironman.yml
+blocked-features:
+  - trade
+  - auctions
+  - bazaar
+  - votes
+```
+
+Rewards of votes, vote parties and leaderboards are then kept until the player switches to a profile that allows them, and
+the player is told so. The limits for offline players apply to them too: `offline.max-per-player` and
+`offline.expire-days`.
+
+If RoyalSkyblock is missing or does not start on a server that used it, rewards wait instead of going to the wrong place.
+If you removed it for good, run `/royalvotes skyblock-removed confirm` and restart.
+
 ## EconGuard
 
 [EconGuard](https://github.com/RoyalMCPlugins/EconGuard) is optional. When it and a Vault economy are installed, the
@@ -230,6 +256,7 @@ the meantime. The servers' clocks should be right, as they decide which day a vo
 | `/royalvotes key`, `/royalvotes token` | `royalvotes.admin` | What to enter on a vote site. Click to copy. |
 | `/royalvotes import` | `royalvotes.admin` | Add this server's `data.yml` to the shared database. |
 | `/royalvotes test` | `royalvotes.admin` | Send a test vote to the listener. It is not counted. |
+| `/royalvotes skyblock-removed confirm` | `royalvotes.admin` | After removing RoyalSkyblock for good: pay rewards without profiles again. Counts for all Royal plugins on the server. |
 
 All command output, including the admin commands, is under `messages:` in `config.yml`. A message
 missing from your `config.yml` uses the plugin's built-in default; set one to `""` to silence it.

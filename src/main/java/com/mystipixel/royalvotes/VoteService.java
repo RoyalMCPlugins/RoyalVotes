@@ -14,6 +14,8 @@ import com.mystipixel.royalvotes.data.VoteRules;
 import com.mystipixel.royalvotes.data.VoteStore;
 import com.mystipixel.royalvotes.hook.BedrockNames;
 import com.mystipixel.royalvotes.hook.RewardCoins;
+import com.mystipixel.royalvotes.hook.SkyblockProfiles;
+import com.mystipixel.royalvotes.hook.SkyblockProfiles.Payout;
 import com.mystipixel.royalvotes.network.Network;
 import com.mystipixel.royalvotes.party.VoteParty;
 import com.mystipixel.royalvotes.reward.Reward;
@@ -55,6 +57,8 @@ import java.util.regex.Pattern;
 public final class VoteService {
 
     private static final Pattern UNSAFE_SERVICE = Pattern.compile("[^A-Za-z0-9._-]");
+    // a vote party pays everybody at once, and writing that many players in one tick would be felt
+    private static final int PARTY_SAVES_PER_TICK = 4;
 
     private record Bonus(String id, double chance, Reward reward) {
     }
@@ -62,6 +66,7 @@ public final class VoteService {
     private final RoyalVotesPlugin plugin;
     private final VoteStore store;
     private final SkyblockSave skyblock;
+    private final SkyblockProfiles profiles;
     private final RewardCoins coins;
     private final VoteParty party;
     private final Leaderboards boards;
@@ -83,9 +88,11 @@ public final class VoteService {
     private boolean streaksEnabled;
     private Thresholds streakRewards = new Thresholds();
     private Thresholds milestoneRewards = new Thresholds();
-    public VoteService(RoyalVotesPlugin plugin, VoteStore store) {
+
+    public VoteService(RoyalVotesPlugin plugin, VoteStore store, SkyblockProfiles profiles) {
         this.plugin = plugin;
         this.store = store;
+        this.profiles = profiles;
         this.skyblock = SkyblockSave.register(plugin);
         this.coins = new RewardCoins(plugin);
         this.party = new VoteParty(plugin, store, coins);
@@ -165,6 +172,8 @@ public final class VoteService {
         DELIVERED,
         /** stored until the player joins */
         QUEUED,
+        /** stored until the online player's RoyalSkyblock profile can take the reward */
+        HELD,
         /** handed to the database, for the server the player is on */
         SHARED,
         /** ignored: the player already has offline.max-per-player votes waiting */
@@ -217,13 +226,18 @@ public final class VoteService {
         Player player = Bukkit.getPlayerExact(username);
         // A player still inside the join delay is treated as offline: the plugins the delay waits for
         // may not have their data loaded yet. The join task pays the vote with the rest of the queue.
-        boolean joiningNow = player != null && joining.containsKey(player.getUniqueId());
-        if (player != null && !joiningNow) {
+        boolean joiningNow = player != null && !isReady(player);
+        Payout payout = player == null ? Payout.LATER : profiles.payout(player.getUniqueId());
+        if (player != null && !joiningNow && payout == Payout.NOW) {
             payouts.execute(() -> deliverLive(player, pending));
             return Received.DELIVERED;
         }
+        if (player != null && payout == Payout.LATER) {
+            hold(player, pending);
+            return Received.HELD;
+        }
         if (!store.enqueue(pending, maxQueued)) {
-            if (joiningNow) {
+            if (joiningNow && payout == Payout.NOW) {
                 // they are online, so paying a moment early beats dropping the vote
                 payouts.execute(() -> deliverLive(player, pending));
                 return Received.DELIVERED;
@@ -234,7 +248,18 @@ public final class VoteService {
         }
         // written now rather than on the save timer, so a crash does not lose a vote that was just queued
         store.saveIfDirty(true);
-        return Received.QUEUED;
+        if (player == null || joiningNow) {
+            return Received.QUEUED;
+        }
+        profiles.hold(player.getUniqueId());
+        return Received.HELD;
+    }
+
+    // not limited by offline.max-per-player: they are online, and only waiting for their profile to load
+    private void hold(Player player, PendingVote vote) {
+        store.requeue(List.of(vote));
+        store.saveIfDirty(true);
+        profiles.hold(player.getUniqueId());
     }
 
     /** A player has joined. */
@@ -322,9 +347,62 @@ public final class VoteService {
         joining.computeIfPresent(uuid, (id, tasks) -> tasks <= 1 ? null : tasks - 1);
     }
 
-    /** Whether the join delay of an online player is over, so that they can be given something. */
+    /** Whether the join delay of an online player is over. */
     public boolean isReady(Player player) {
         return !joining.containsKey(player.getUniqueId());
+    }
+
+    /** Whether a reward given to this online player now would reach them. */
+    public boolean canBePaid(Player player) {
+        return isReady(player) && profiles.payout(player.getUniqueId()) == Payout.NOW;
+    }
+
+    /**
+     * As {@link #canBePaid}, for a player who has something waiting: if they can't be paid it is held for them, and
+     * they are told when that is because of their profile.
+     */
+    public boolean canBePaidOrHold(Player player) {
+        UUID uuid = player.getUniqueId();
+        if (!isReady(player)) {
+            return false;   // the join task looks again
+        }
+        Payout payout = profiles.payout(uuid);
+        if (payout == Payout.NOW) {
+            return true;
+        }
+        profiles.hold(uuid);
+        if (payout == Payout.BLOCKED && profiles.firstTimeBlocked(uuid)) {
+            tell(player, plugin.message("rewards-blocked", "days", String.valueOf(expireMillis / 86_400_000L)));
+        }
+        return false;
+    }
+
+    /** Whether something was held for this player, who can be paid now. */
+    public boolean release(Player player) {
+        return profiles.release(player.getUniqueId());
+    }
+
+    // on a network, looking for changes does this
+    private void payHeld() {
+        for (UUID uuid : profiles.held()) {
+            Player player = Bukkit.getPlayer(uuid);
+            if (player == null) {
+                profiles.release(uuid);
+            } else if (canBePaidOrHold(player)) {
+                profiles.release(uuid);
+                deliverQueued(player);
+            }
+        }
+    }
+
+    public void left(UUID uuid) {
+        profiles.release(uuid);
+    }
+
+    private static void tell(Player player, String message) {
+        if (!message.isEmpty()) {
+            player.sendMessage(Text.chat(message));
+        }
     }
 
     /** Whether a vote received today is waiting in the player's queue, i.e. is about to be paid. */
@@ -355,12 +433,13 @@ public final class VoteService {
         }
         UUID uuid = player.getUniqueId();
         List<String> names = queueNames(player.getName());
+        if (names.stream().allMatch(name -> store.pendingCount(name) == 0)
+                && !store.hasPrize(uuid, name -> isNameOf(name, player.getName())) || !canBePaidOrHold(player)) {
+            return;
+        }
         List<PendingVote> votes = names.stream().flatMap(name -> store.drain(name).stream())
                 .sorted(Comparator.comparingLong(PendingVote::receivedAt)).toList();
         List<Prize> prizes = store.takePrizes(uuid, name -> isNameOf(name, player.getName()));
-        if (votes.isEmpty() && prizes.isEmpty()) {
-            return;
-        }
         QueuedBatch batch = new QueuedBatch(votes, prizes);
         inFlight.add(batch);
         store.saveThen(saved -> {
@@ -397,7 +476,7 @@ public final class VoteService {
 
     private void payBatch(UUID uuid, QueuedBatch batch) {
         Player player = Bukkit.getPlayer(uuid);
-        if (player == null || !player.isOnline()) {
+        if (player == null || !player.isOnline() || !canBePaidOrHold(player)) {
             putBack(batch);
             return;
         }
@@ -426,9 +505,12 @@ public final class VoteService {
     }
 
     private void tellDelivered(Player player, int votes) {
-        String message = votes == 0 ? "" : plugin.message("queued-delivered", "amount", String.valueOf(votes));
-        if (!message.isEmpty()) {
-            player.sendMessage(Text.chat(message));
+        if (votes == 0) {
+            return;
+        }
+        tell(player, plugin.message("queued-delivered", "amount", String.valueOf(votes)));
+        if (profiles.inUse()) {
+            tell(player, plugin.message("rewards-on-profile"));
         }
     }
 
@@ -469,10 +551,9 @@ public final class VoteService {
             boards.reward(player, prize);
             return;
         }
-        String message = plugin.message("party-missed");
-        // by UUID: they were at the party, but still joining
-        if (prize.uuid() == null && !message.isEmpty()) {
-            player.sendMessage(Text.chat(message));
+        // by UUID: they were at the party, but could not be paid yet
+        if (prize.uuid() == null) {
+            tell(player, plugin.message("party-missed"));
         }
         party.reward(player);
     }
@@ -518,10 +599,27 @@ public final class VoteService {
             store.saveIfDirty(true);
             return;
         }
+        if (!canBePaid(player)) {
+            hold(player, vote);
+            return;
+        }
         try {
             deliver(player, vote, false);
         } finally {
             savePayout(player);
+        }
+    }
+
+    /** Write what a vote party gave these players, a few of them per tick. */
+    public void saveAfterParty(List<Player> paid) {
+        for (int i = 0; i < paid.size(); i++) {
+            Player player = paid.get(i);
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                // those who left have been saved
+                if (player.isOnline()) {
+                    savePayout(player);
+                }
+            }, 1 + i / PARTY_SAVES_PER_TICK);
         }
     }
 
@@ -614,6 +712,7 @@ public final class VoteService {
             network.tick();
         } else {
             party.tick();
+            payHeld();
         }
     }
 

@@ -190,7 +190,8 @@ public final class VoteParty {
         countdown = NOT_COUNTING;
         leftOver = false;
         List<Player> players = List.copyOf(Bukkit.getOnlinePlayers());
-        queueForAbsent(store.startPendingParty(), players);
+        List<Player> payable = players.stream().filter(plugin.votes()::canBePaid).toList();
+        queueForAbsent(store.startPendingParty(), players, payable);
         if (store.partyCount() >= required) {
             // filled again while this one was waiting
             fill(store.partyCount() - required);
@@ -199,9 +200,11 @@ public final class VoteParty {
         store.saveIfDirty(true);
 
         begin(players);
-        for (Player online : players) {
-            if (plugin.votes().isReady(online)) {
-                reward(online);
+        payable.forEach(this::reward);
+        plugin.votes().saveAfterParty(payable);
+        for (Player player : players) {
+            if (!payable.contains(player)) {
+                plugin.votes().deliverQueued(player);
             }
         }
     }
@@ -215,15 +218,16 @@ public final class VoteParty {
         globalCommands.forEach(ConsoleCommands::run);
     }
 
-    // offline voters, and players who joined a moment ago, whose data other plugins may still be loading
-    private void queueForAbsent(List<String> voters, List<Player> online) {
+    // offline voters, players who joined a moment ago, whose data other plugins may still be loading, and those whose
+    // RoyalSkyblock profile can't take the reward
+    private void queueForAbsent(List<String> voters, List<Player> online, List<Player> payable) {
         if (playerReward.isEmpty()) {
             return;
         }
         long now = System.currentTimeMillis();
         List<Prize> prizes = new ArrayList<>();
         for (Player player : online) {
-            if (!plugin.votes().isReady(player)) {
+            if (!payable.contains(player)) {
                 prizes.add(new Prize(Prize.Kind.PARTY, player.getUniqueId(), player.getName(), 0, 0, "", now));
             }
         }
