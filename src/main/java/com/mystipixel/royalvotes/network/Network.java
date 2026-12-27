@@ -165,7 +165,12 @@ public final class Network {
 
     public void reload(FileConfiguration config) {
         payHere = config.getBoolean("storage.pay-here", true);
-        if (votes.party().hasGlobalCommands() && !config.isSet("party.global-commands-once")) {
+        if (votes.party().hasGlobalCommands() && votes.party().commandsOnce() && !payHere) {
+            plugin.getLogger().warning("party.global-commands never run on this server, because it has"
+                    + " storage.pay-here: false. Put them on a server that pays, or set party.global-commands-once to"
+                    + " false here.");
+        }
+        if (votes.party().hasGlobalCommands() && payHere && !config.isSet("party.global-commands-once")) {
             plugin.getLogger().info("party.global-commands run on every server that shares this database and has"
                     + " them. Add \"global-commands-once: true\" under party in config.yml on each server to run them"
                     + " on one server only.");
