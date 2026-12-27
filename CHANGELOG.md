@@ -1,3 +1,29 @@
+## 2026.52.2 - 2026-12-26
+
+Vote rewards now work together with RoyalSkyblock profiles. Without RoyalSkyblock, votes and rewards work as before.
+
+### Before you update
+- Back up `plugins/RoyalVotes/` first, and your database if you use `storage.type: MYSQL`.
+- The way votes are stored has not changed. You can go back to 2026.52.1.
+- Votes, streaks, totals, leaderboards and the vote party still belong to the player, not to a profile. Nothing is moved.
+- **With RoyalSkyblock** you need version 2026.52.2 or newer. With an older one, vote rewards wait until you update it.
+- New messages are added to your `config.yml` by itself, and the old file is kept as a backup. With RoyalSkyblock, `queued-delivered-profile` is used instead of `queued-delivered`. If you changed the old message, change the new one too.
+- If RoyalSkyblock is missing at a start on a server that used it, rewards wait until it is back. Waiting votes are still dropped after `offline.expire-days` (7 by default).
+- If you remove RoyalSkyblock for good, run `/royalvotes skyblock-removed confirm` and restart. This counts for all Royal plugins on that server. **Only confirm when no server on that database runs RoyalSkyblock any more.**
+
+### Features
+- With RoyalSkyblock, rewards go to the profile the player is on when they are paid. The message about waiting votes says so.
+- Rewards wait while no profile is loaded, for example when a player joins or changes servers. They are paid a moment later.
+- You can block vote rewards on a gamemode. They are allowed everywhere by default, Ironman included. To block them, add `votes` to `blocked-features` in that gamemode's file in `plugins/RoyalSkyblock/gamemodes/` and reload RoyalSkyblock.
+- If the file has no `blocked-features` list yet, write every feature you want blocked in it, for example `trade`, `auctions`, `bazaar` and `votes`.
+- Blocked rewards are kept until the player switches to a profile that allows them, and the player is told. `offline.max-per-player` and `offline.expire-days` count for these votes too. A waiting vote counts towards the total and streak once it is paid.
+- Players with `royalskyblock.gamemode.bypass` are never blocked.
+- `/royalvotes status` shows whether RoyalSkyblock is running.
+- With EconGuard 2026.52.2, reports about coins from vote rewards name the profile that was paid. EconGuard stays optional.
+
+### Fixes
+- Vote party rewards are handled more safely after a crash on servers with RoyalSkyblock.
+
 ## 2026.52.1 - 2026-12-25
 
 ### Before you update
