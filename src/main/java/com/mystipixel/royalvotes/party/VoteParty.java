@@ -40,6 +40,7 @@ public final class VoteParty {
     private String announce = "";
     private Reward playerReward = Reward.NONE;
     private List<String> globalCommands = List.of();
+    private boolean commandsOnce;
     private String broadcast = "";
     private int minOnline;
     private String waitingMessage = "";
@@ -68,6 +69,8 @@ public final class VoteParty {
         announce = config.getString("party.announce-message", "");
         playerReward = Reward.load(config.getConfigurationSection("party.player-reward"));
         globalCommands = List.copyOf(config.getStringList("party.global-commands"));
+        // a config.yml from before this setting ran them on every server of a network, so without it that stays
+        commandsOnce = config.getBoolean("party.global-commands-once", false);
         broadcast = config.getString("party.broadcast", "");
         minOnline = Math.max(0, config.getInt("party.min-online", 0));
         waitingMessage = config.getString("party.waiting-message");
@@ -200,6 +203,7 @@ public final class VoteParty {
         store.saveIfDirty(true);
 
         begin(players);
+        runGlobalCommands();
         if (!playerReward.isEmpty()) {
             payable.forEach(this::reward);
             plugin.votes().saveAfterParty(payable);
@@ -211,12 +215,15 @@ public final class VoteParty {
         }
     }
 
-    /** Everything about a party on this server except the players' rewards. */
+    /** Tells this server that a party has started: the broadcast and the event. */
     public void begin(List<Player> players) {
         if (!broadcast.isEmpty()) {
             Bukkit.broadcast(Text.chat(broadcast));
         }
         Bukkit.getPluginManager().callEvent(new VotePartyEvent(players));
+    }
+
+    public void runGlobalCommands() {
         globalCommands.forEach(ConsoleCommands::run);
     }
 
@@ -268,6 +275,15 @@ public final class VoteParty {
 
     public boolean rewardsOfflineVoters() {
         return rewardOfflineVoters && !playerReward.isEmpty();
+    }
+
+    public boolean hasGlobalCommands() {
+        return !globalCommands.isEmpty();
+    }
+
+    /** With servers sharing a database: whether one of them runs the commands, instead of each its own. */
+    public boolean commandsOnce() {
+        return commandsOnce;
     }
 
     public boolean hasReward() {

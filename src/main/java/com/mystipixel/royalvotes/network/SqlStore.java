@@ -50,6 +50,8 @@ final class SqlStore {
     /** Places kept of a finished week or month, for the announcement on every server. */
     private static final int KEPT_PLACES = 100;
 
+    // stands for a party's global-commands among the players it has paid
+    private static final UUID COMMANDS = new UUID(0, 0);
     private static final String CHANGE = "change_no";
     private static final String PARTY_COUNT = "party_count";
     private static final String PARTY_PENDING = "party_pending";
@@ -574,6 +576,11 @@ final class SqlStore {
             }
             return unpaid;
         });
+    }
+
+    /** Whether this server is the first to ask for a party's global-commands, and so the one that runs them. */
+    boolean claimPartyCommands(long party) throws SQLException {
+        return change((connection, change) -> markPaid(connection, party, COMMANDS));
     }
 
     /** Keep a reward from {@link #claimParty} for players who have left meanwhile. */
