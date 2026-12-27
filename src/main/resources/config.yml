@@ -237,7 +237,8 @@ party:
   # Run from the console when the party starts.
   global-commands: []
   # Only matters for servers that share a database. true: one of the servers that have
-  # commands above runs its list, whichever is first. false: each of them runs its own list.
+  # commands above runs its list, whichever is first, but never one with pay-here: false. Set
+  # it on every server. false: each runs its own list, which commands with @a need.
   global-commands-once: true
   # Given to each online player. Only %player% and PlaceholderAPI apply here.
   player-reward:

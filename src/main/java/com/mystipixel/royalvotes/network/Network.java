@@ -569,8 +569,11 @@ public final class Network {
         votes.party().begin(players);
         if (votes.party().hasGlobalCommands()) {
             if (votes.party().commandsOnce()) {
-                commandParties.add(party);
-                claimCommands();
+                // a lobby must not take them from the servers that can pay
+                if (payHere) {
+                    commandParties.add(party);
+                    claimCommands();
+                }
             } else {
                 votes.party().runGlobalCommands();
             }
