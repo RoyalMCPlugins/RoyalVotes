@@ -96,6 +96,9 @@ public final class Network {
     private Set<String> prizeNames = Set.of();
     private final Deque<Owed> owed = new ArrayDeque<>();
     private boolean payingParty;
+    // parties whose global-commands this server would run, if it is the first to ask
+    private final Deque<Long> commandParties = new ArrayDeque<>();
+    private boolean claimingCommands;
     private SqlStore.State state;
     private long lastParty;
     private long clockOffset;
@@ -162,6 +165,11 @@ public final class Network {
 
     public void reload(FileConfiguration config) {
         payHere = config.getBoolean("storage.pay-here", true);
+        if (votes.party().hasGlobalCommands() && !config.isSet("party.global-commands-once")) {
+            plugin.getLogger().info("party.global-commands run on every server that shares this database and has"
+                    + " them. Add \"global-commands-once: true\" under party in config.yml on each server to run them"
+                    + " on one server only.");
+        }
     }
 
     /** Call in onDisable, after the listener has stopped. */
@@ -427,6 +435,7 @@ public final class Network {
         }
         countDown();
         payParty();
+        claimCommands();
         look();
     }
 
@@ -558,6 +567,14 @@ public final class Network {
     private void hold(long party) {
         List<Player> players = List.copyOf(Bukkit.getOnlinePlayers());
         votes.party().begin(players);
+        if (votes.party().hasGlobalCommands()) {
+            if (votes.party().commandsOnce()) {
+                commandParties.add(party);
+                claimCommands();
+            } else {
+                votes.party().runGlobalCommands();
+            }
+        }
         if (players.isEmpty() || !votes.party().hasReward()) {
             return;
         }
@@ -569,6 +586,22 @@ public final class Network {
         }
         owed.add(new Owed(party, ready, later));
         payParty();
+    }
+
+    // tried again every second until the database has answered
+    private void claimCommands() {
+        Long party = commandParties.peek();
+        if (party == null || claimingCommands) {
+            return;
+        }
+        claimingCommands = true;
+        run("run the vote party's commands", () -> sql.claimPartyCommands(party), first -> {
+            claimingCommands = false;
+            commandParties.remove(party);
+            if (first) {
+                votes.party().runGlobalCommands();
+            }
+        }, () -> claimingCommands = false);
     }
 
     // tried again every second until the database has taken it

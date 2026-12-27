@@ -200,6 +200,11 @@ class SqlStoreTest {
         second.putBack(ALEX, List.of(), offline.prizes());
         assertEquals(1, claim(first, ALEX, "Alex").prizes().size());
         assertEquals(0, claim(first, ALEX, "Alex").prizes().size());
+        // the commands of a party are one server's, and don't touch what the players get
+        assertTrue(second.claimPartyCommands(party));
+        assertFalse(first.claimPartyCommands(party));
+        assertFalse(second.claimPartyCommands(party));
+        assertTrue(first.claimPartyCommands(party + 1));
     }
 
     @Test
