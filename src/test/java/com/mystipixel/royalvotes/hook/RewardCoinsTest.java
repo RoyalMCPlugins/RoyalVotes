@@ -25,16 +25,35 @@ class RewardCoinsTest {
             });
     private final List<String> reported = new ArrayList<>();
     private double balance = 100.1;
+    private String profile;
 
     private RewardCoins coins(boolean econGuard) {
-        return new RewardCoins(() -> econGuard, p -> balance,
-                (p, action, amount, after, item) -> reported.add(action + " " + amount + " " + after + " " + item), Logger.getAnonymousLogger());
+        return new RewardCoins(() -> econGuard, p -> balance, p -> profile,
+                (p, action, amount, after, item, on) -> reported.add(action + " " + amount + " " + after + " " + item
+                        + (on == null ? "" : " on " + on)), Logger.getAnonymousLogger());
     }
 
     @Test
     void reportsExactlyWhatTheRewardPaid() {
         coins(true).measure(player, "reward", "x", () -> balance = 100.3);
         assertEquals(List.of("reward 0.2 100.3 x"), reported);
+    }
+
+    @Test
+    void theReportNamesTheProfileThatWasPaid() {
+        profile = "solo";
+        coins(true).measure(player, "reward", "x", () -> balance = 200.1);
+        assertEquals(List.of("reward 100.0 200.1 x on solo"), reported);
+    }
+
+    @Test
+    void aRewardThatChangesTheProfileIsNotReported() {
+        profile = "solo";
+        coins(true).measure(player, "reward", "x", () -> {
+            profile = "other";
+            balance = 900;
+        });
+        assertTrue(reported.isEmpty(), "the balance is another profile's");
     }
 
     @Test
@@ -59,7 +78,7 @@ class RewardCoinsTest {
         List<String> ran = new ArrayList<>();
         new RewardCoins(() -> false, p -> {
             throw new AssertionError("read the balance");
-        }, (p, action, amount, after, item) -> reported.add(action), Logger.getAnonymousLogger()).measure(player, "reward", null, () -> ran.add("x"));
+        }, p -> profile, (p, action, amount, after, item, on) -> reported.add(action), Logger.getAnonymousLogger()).measure(player, "reward", null, () -> ran.add("x"));
         assertEquals(List.of("x"), ran);
         assertTrue(reported.isEmpty());
     }
@@ -71,7 +90,7 @@ class RewardCoinsTest {
         coins(true).measure(player, "reward", null, () -> ran.add("missing"));
         new RewardCoins(() -> true, p -> {
             throw new IllegalStateException("economy down");
-        }, (p, action, amount, after, item) -> reported.add(action), Logger.getAnonymousLogger())
+        }, p -> profile, (p, action, amount, after, item, on) -> reported.add(action), Logger.getAnonymousLogger())
                 .measure(player, "reward", null, () -> ran.add("failing"));
         assertEquals(List.of("missing", "failing"), ran);
         assertTrue(reported.isEmpty());

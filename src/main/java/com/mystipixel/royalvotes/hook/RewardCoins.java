@@ -6,7 +6,9 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.math.BigDecimal;
+import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -24,29 +26,35 @@ public final class RewardCoins {
     /** Where a gain goes; {@link EconGuardReporter} outside tests. */
     @FunctionalInterface
     interface Report {
-        void gained(Player player, String action, double amount, double balanceAfter, String item);
+        void gained(Player player, String action, double amount, double balanceAfter, String item,
+                    String profile);
     }
 
     private final BooleanSupplier present;
     private final ToDoubleFunction<Player> balances;
+    // the RoyalSkyblock profile a player is on, or null
+    private final Function<Player, String> profiles;
     private final Report report;
     private final Logger logger;
     private boolean warned;
 
-    public RewardCoins(Plugin plugin) {
+    public RewardCoins(Plugin plugin, SkyblockProfiles skyblock) {
         this.logger = plugin.getLogger();
         EconGuardReporter guard = new EconGuardReporter(logger);
         VaultEconomy economy = new VaultEconomy(plugin);
         this.present = guard::isPresent;
         this.balances = player -> economy.isReady() ? economy.balance(player) : Double.NaN;
-        this.report = (player, action, amount, after, item) -> guard.record(player.getUniqueId(),
+        this.profiles = player -> skyblock.profile(player.getUniqueId());
+        this.report = (player, action, amount, after, item, profile) -> guard.record(player.getUniqueId(),
                 player.getName(), SOURCE, action, amount, true, after, null, null,
-                EconGuardReporter.fit(item), null);
+                EconGuardReporter.fit(item), null, profile, null);
     }
 
-    RewardCoins(BooleanSupplier present, ToDoubleFunction<Player> balances, Report report, Logger logger) {
+    RewardCoins(BooleanSupplier present, ToDoubleFunction<Player> balances, Function<Player, String> profiles,
+                Report report, Logger logger) {
         this.present = present;
         this.balances = balances;
+        this.profiles = profiles;
         this.report = report;
         this.logger = logger;
     }
@@ -62,23 +70,24 @@ public final class RewardCoins {
      */
     public void measure(Player player, String action, String item, Runnable reward) {
         double before = active() ? balance(player) : Double.NaN;
+        String profile = Double.isFinite(before) ? profiles.apply(player) : null;
         try {
             reward.run();
         } finally {
-            paid(player, before, action, item);
+            paid(player, before, action, item, profile);
         }
     }
 
-    private void paid(Player player, double before, String action, String item) {
-        // a player the reward kicked may read as another balance
-        if (!Double.isFinite(before) || !player.isOnline()) {
+    private void paid(Player player, double before, String action, String item, String profile) {
+        // a player the reward kicked, or moved to another profile, may read as another balance
+        if (!Double.isFinite(before) || !player.isOnline() || !Objects.equals(profile, profiles.apply(player))) {
             return;
         }
         double after = balance(player);
         if (Double.isFinite(after) && after > before) {
             // decimal arithmetic: 100.3 - 100.1 is 0.2 here, not 0.20000000000000284
             double amount = BigDecimal.valueOf(after).subtract(BigDecimal.valueOf(before)).doubleValue();
-            report.gained(player, action, amount, after, item);
+            report.gained(player, action, amount, after, item, profile);
         }
     }
 

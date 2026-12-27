@@ -5,6 +5,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 
 import java.util.UUID;
 
@@ -37,5 +38,10 @@ public final class JoinListener implements Listener {
             plugin.votes().deliverQueued(player);
             plugin.reminders().joined(player, aboutToBePaid);
         }, delay);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        plugin.votes().left(event.getPlayer().getUniqueId());
     }
 }

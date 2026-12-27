@@ -275,6 +275,8 @@ class VoteStoreTest {
         assertTrue(loaded.partyPending());
         assertEquals(List.of(".Alex"), loaded.startPendingParty());
         assertFalse(loaded.partyPending());
+        assertTrue(loaded.hasPrize(STEVE, name -> false));
+        assertFalse(loaded.hasPrize(UUID.randomUUID(), "Steve"::equalsIgnoreCase));
         assertEquals(List.of(won), loaded.takePrizes(STEVE, "Renamed"::equalsIgnoreCase));
         assertEquals(List.of(), loaded.takePrizes(STEVE, "Steve"::equalsIgnoreCase));
         assertEquals(List.of(missed), loaded.takePrizes(UUID.randomUUID(), ".alex"::equalsIgnoreCase));

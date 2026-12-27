@@ -17,6 +17,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -26,11 +27,13 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.ToLongFunction;
+import java.util.logging.Level;
 
 public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
 
     private static final List<String> SUBCOMMANDS = List.of("reload", "status", "fakevote", "stats", "party",
-            "set", "add", "remove", "queue", "key", "token", "test", "import");
+            "set", "add", "remove", "queue", "key", "token", "test", "import",
+            "skyblock-removed");
     private static final List<String> EDITS = List.of("set", "add", "remove");
     private static final List<String> TAKE_PLAYER = List.of("fakevote", "stats", "queue", "set", "add", "remove");
     private static final List<String> FIELDS = List.of("total", "streak", "best-streak", "week", "month");
@@ -63,6 +66,10 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                         : plugin.message("admin.status.party-off");
                 say(sender, plugin.message("admin.status.party", "party", party));
                 say(sender, plugin.message("admin.status.storage", "storage", plugin.storageSummary()));
+                String skyblock = plugin.skyblockSummary();
+                if (skyblock != null) {
+                    say(sender, plugin.message("admin.status.skyblock", "skyblock", skyblock));
+                }
             }
             case "fakevote" -> {
                 if (args.length < 2) {
@@ -77,6 +84,7 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                     case DELIVERED -> plugin.message("admin.fakevote.sent", "player", args[1], "service", service);
                     case SHARED -> plugin.message("admin.fakevote.sent-shared", "player", args[1], "service", service);
                     case QUEUED -> plugin.message("admin.fakevote.sent-queued", "player", args[1], "service", service);
+                    case HELD -> plugin.message("admin.fakevote.sent-held", "player", args[1], "service", service);
                     case QUEUE_FULL -> plugin.message("admin.fakevote.queue-full", "player", args[1],
                             "service", service, "max", String.valueOf(plugin.votes().maxQueued()));
                     case INVALID_USERNAME -> plugin.message("admin.fakevote.invalid-username", "player", args[1]);
@@ -149,9 +157,25 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
                 case UNREADABLE -> plugin.message("admin.import.unreadable");
                 case FAILED -> plugin.message("admin.database-failed");
             }), () -> say(sender, plugin.message("admin.import.not-shared")));
+            case "skyblock-removed" -> skyblockRemoved(sender, label, args);
             default -> say(sender, plugin.message("admin.usage", "label", label));
         }
         return true;
+    }
+
+    private void skyblockRemoved(CommandSender sender, String label, String[] args) {
+        if (args.length < 2 || !args[1].equalsIgnoreCase("confirm")) {
+            say(sender, plugin.message("admin.skyblock-removed.ask", "label", label));
+            return;
+        }
+        try {
+            say(sender, plugin.profiles().confirmRemoval(sender.getName())
+                    ? plugin.message("admin.skyblock-removed.done")
+                    : plugin.message("admin.skyblock-removed.still-there"));
+        } catch (IOException failed) {
+            plugin.getLogger().log(Level.SEVERE, "Could not write down that RoyalSkyblock was removed", failed);
+            say(sender, plugin.message("admin.skyblock-removed.failed"));
+        }
     }
 
     /** {@code /rv set|add|remove <player> <field> <number>}. */
@@ -275,6 +299,8 @@ public final class RoyalVotesCommand implements CommandExecutor, TabCompleter {
             }
         } else if (args.length == 2 && args[0].equalsIgnoreCase("party")) {
             options.addAll(List.of("start", "set"));
+        } else if (args.length == 2 && args[0].equalsIgnoreCase("skyblock-removed")) {
+            options.add("confirm");
         } else if (args.length == 3 && EDITS.contains(args[0].toLowerCase(Locale.ROOT))) {
             options.addAll(FIELDS);
         } else if (args.length == 3 && args[0].equalsIgnoreCase("queue")) {
