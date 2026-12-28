@@ -560,7 +560,8 @@ public final class RoyalVotesPlugin extends JavaPlugin implements Listener {
                 .leaveOut("rewards", "streaks.rewards", "milestones", "leaderboards.week.rewards",
                         "leaderboards.month.rewards", "party.player-reward",
                         "listener.replay-no-timestamp-cooldown-minutes",
-                        "listener.max-connections-per-ip-per-minute", "party.announce-message", "party.broadcast")
+                        "listener.max-connections-per-ip-per-minute", "party.announce-message", "party.broadcast",
+                        "party.global-commands-once")
                 .applyAndLog();
         if (changed) {
             reloadConfig();
