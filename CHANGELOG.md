@@ -1,3 +1,13 @@
+## 2026.52.3 - 2026-12-27
+
+### Before you update
+- This version changes no database tables, and an existing config keeps working as it did.
+- Servers that share a database should be updated together before you use the new setting.
+
+### Features
+- **`party.global-commands-once`**, for servers that share one database. With `true`, only one of the servers that have `global-commands` runs its list when a vote party starts, whichever is first. That is never a server with `storage.pay-here: false`. With `false`, every server runs its own list, which commands with `@a` need.
+- New installs have it on. An older config doesn't get the line by itself and keeps running the commands on every server. To change that, add `global-commands-once: true` under `party` on every server. The console reminds you if it applies to you.
+
 ## 2026.52.2 - 2026-12-26
 
 Vote rewards now work together with RoyalSkyblock profiles. Without RoyalSkyblock, votes and rewards work as before.
